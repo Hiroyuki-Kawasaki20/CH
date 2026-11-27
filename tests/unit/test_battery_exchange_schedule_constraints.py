@@ -118,6 +118,35 @@ def test_exchange_keeps_internal_times_across_break_and_midnight():
     assert mountain["end_secs"] > 24 * 3600
 
 
+def test_relief_evacuated_mountain_is_checked_against_actual_pre_exchange_schedule():
+    main_start = 23 * 3600 + 45 * 60
+    actual_start = 22 * 3600 + 5 * 60
+    actual_end = 23 * 3600 + 5 * 60
+    arrival = 23 * 3600 + 35 * 60
+    deadline = 23 * 3600 + 25 * 60
+
+    request = {
+        "main_lane_rows": [{"山通番": 21, "開始時間_秒": actual_start}],
+        "relief_lane_rows": [],
+        "virtual_row": {"山通番": -1, "引取工数_秒": 600, "開始時間_秒": 20 * 3600 + 5 * 60},
+        "work_map": {21: 3600, -1: 600},
+        "start_floor_map": {21: actual_start, -1: 20 * 3600 + 5 * 60},
+        "deadline_map": {21: deadline, -1: None},
+        "main_limit_end_secs": 24 * 3600,
+        "lane_start_secs": main_start,
+        "relief_lane_start_secs": main_start,
+        "latest_start_map": {21: arrival},
+    }
+    reconstructed_only = insert_virtual_mountain_into_lane(**request)
+    result = insert_virtual_mountain_into_lane(
+        **request,
+        baseline_schedule_map={21: {"start_secs": actual_start, "end_secs": actual_end}},
+    )
+
+    assert reconstructed_only["inserted"] is True
+    assert result["inserted"] is False
+
+
 def test_unmatched_deadline_is_explicit_without_changing_default_off_export():
     details = pd.DataFrame([{
         "山通番": 1,

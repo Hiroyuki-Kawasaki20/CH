@@ -418,6 +418,7 @@ def insert_virtual_mountain_into_lane(
     lane_start_secs: Optional[int] = None,
     relief_lane_start_secs: Optional[int] = None,
     latest_start_map: Optional[Dict[int, int]] = None,
+    baseline_schedule_map: Optional[Dict[int, dict]] = None,
 ) -> dict:
     """Insert a virtual mountain only when the resulting plan preserves constraints."""
     current_main = [dict(row) for row in main_lane_rows]
@@ -469,14 +470,38 @@ def insert_virtual_mountain_into_lane(
     baseline_end = {}
     baseline_start_lateness = {}
     latest_start_map = latest_start_map or {}
+    baseline_schedule_provided = baseline_schedule_map is not None
+    baseline_schedule_map = baseline_schedule_map or {}
+    existing_yamas = {int(row["山通番"]) for row in current_main + current_relief}
+    if baseline_schedule_provided and any(
+        baseline_schedule_map.get(yama_no, {}).get("start_secs") is None
+        or baseline_schedule_map.get(yama_no, {}).get("end_secs") is None
+        for yama_no in existing_yamas
+    ):
+        return {
+            "inserted": False,
+            "insert_mode": None,
+            "insert_index": None,
+            "virtual_yama_no": virtual_yama_no,
+            "main_lane_rows": current_main,
+            "relief_lane_rows": current_relief,
+            "main_schedule_rows": baseline_main,
+            "relief_schedule_rows": baseline_relief,
+            "evacuated_existing_rows": [],
+            "main_over_limit": False,
+            "relief_deadline_checks": _revalidate_relief_deadlines(baseline_relief, local_deadline_map),
+        }
     for row in baseline_main + baseline_relief:
         yama_no = int(row["山通番"])
+        actual_baseline = baseline_schedule_map.get(yama_no, {})
+        baseline_start_secs = int(actual_baseline.get("start_secs", row["start_secs"]))
+        baseline_end_secs = int(actual_baseline.get("end_secs", row["end_secs"]))
         deadline = local_deadline_map.get(yama_no)
-        baseline_end[yama_no] = int(row["end_secs"])
-        baseline_lateness[yama_no] = max(0, int(row["end_secs"]) - int(deadline)) if deadline is not None else 0
+        baseline_end[yama_no] = baseline_end_secs
+        baseline_lateness[yama_no] = max(0, baseline_end_secs - int(deadline)) if deadline is not None else 0
         latest_start = latest_start_map.get(yama_no)
         baseline_start_lateness[yama_no] = (
-            max(0, int(row["start_secs"]) - int(latest_start)) if latest_start is not None else 0
+            max(0, baseline_start_secs - int(latest_start)) if latest_start is not None else 0
         )
 
     for insert_index, insert_mode, selected_gap in candidates:

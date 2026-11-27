@@ -77,7 +77,7 @@ from src.services.export_validator import verify_export_invariant
 from src.services.export_archive import archive_export, resolve_archive_dir
 from src.utils.normalizer import _normalize_dest_name, _ZEN2HAN_DIGIT_COLON
 
-APP_VERSION = "2026-11-27 バッテリー交換後の工程別下限・締切判定を修正"
+APP_VERSION = "2026-11-27 バッテリー交換後の工程別下限・締切判定を修正（再配置前計画照合）"
 # ===== CustomTkinter 設定 =====
 ctk.set_appearance_mode("light")
 ctk.set_default_color_theme("blue")
@@ -1434,6 +1434,22 @@ class App(ctk.CTk):
                     )
                     main_lane_rows = [r for r in aggregated_rows if int(r.get("山通番", 0)) in main_yamas]
                     relief_lane_rows = [r for r in aggregated_rows if int(r.get("山通番", 0)) in relief_yamas]
+                    baseline_schedule_map = {}
+                    if not self.mountain_proc.empty and {"山通番", "実開始時間", "実終了時間"}.issubset(self.mountain_proc.columns):
+                        for _, assigned_row in self.mountain_proc[["山通番", "実開始時間", "実終了時間"]].drop_duplicates("山通番").iterrows():
+                            yama_value = pd.to_numeric(assigned_row.get("山通番"), errors="coerce")
+                            if pd.isna(yama_value):
+                                continue
+                            schedule = {}
+                            for key, column in (("start_secs", "実開始時間"), ("end_secs", "実終了時間")):
+                                value = assigned_row.get(column)
+                                if pd.isna(value) or not str(value).strip():
+                                    continue
+                                seconds = _to_operational_timeline_secs(_time_to_seconds(str(value).strip()))
+                                if seconds is not None:
+                                    schedule[key] = int(seconds)
+                            if schedule:
+                                baseline_schedule_map[int(yama_value)] = schedule
 
                     # ステップ5-3以降で使えるように準備データを保持する。
                     self.virtual_insert_context = {
@@ -1443,6 +1459,7 @@ class App(ctk.CTk):
                         "deadline_map": deadline_map,
                         "start_floor_map": start_floor_map,
                         "latest_start_map": latest_start_map,
+                        "baseline_schedule_map": baseline_schedule_map,
                     }
 
                     # 動作確認用ログ（ON時のみ）。
@@ -1470,6 +1487,7 @@ class App(ctk.CTk):
                         lane_start_secs=main_lane_start_secs,
                         relief_lane_start_secs=relief_lane_start_secs,
                         latest_start_map=latest_start_map,
+                        baseline_schedule_map=baseline_schedule_map,
                     )
                     self.virtual_insert_result = result
                     if not result.get("inserted", False):
