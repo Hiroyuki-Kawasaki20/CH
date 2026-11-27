@@ -77,7 +77,7 @@ from src.services.export_validator import verify_export_invariant
 from src.services.export_archive import archive_export, resolve_archive_dir
 from src.utils.normalizer import _normalize_dest_name, _ZEN2HAN_DIGIT_COLON
 
-APP_VERSION = "2026-11-04 起動時stderr警告処理とbat運用案内を修正"
+APP_VERSION = "2026-11-27 バッテリー交換後の工程別下限・締切判定を修正"
 # ===== CustomTkinter 設定 =====
 ctk.set_appearance_mode("light")
 ctk.set_default_color_theme("blue")
@@ -198,6 +198,7 @@ class App(ctk.CTk):
         # 最大2件・最新が先頭。GUI落ち対策でファイルから復元する
         self.lane_end_times_history = load_lane_end_times_history()
         self._last_lane_end_times = {}  # 直前の計算結果を一時保存（push時に使用）
+        self._battery_exchange_plan_valid = True
         self.selected_history_choice = tk.StringVar(value="最新")
         self.late_relief_warnings = []
         self._route_display_to_internal = {}  # "KVC-B7" -> "KVC" のマッピング
@@ -1299,6 +1300,7 @@ class App(ctk.CTk):
         """工程割当: メイン/リリーフの2工程に振り分け"""
         try:
             self.late_relief_warnings = []
+            self._battery_exchange_plan_valid = not bool(self.enable_battery_change.get())
             self.all_mountain_details = build_all_mountain_details(
                 self.group_details, self.size1_mixed_details
             )
@@ -1392,6 +1394,23 @@ class App(ctk.CTk):
                         int(m.get("山通番", 0)): int(m.get("開始時間_秒", 0) or 0)
                         for m in mountain_info
                     }
+                    latest_start_map = {
+                        int(m["山通番"]): int(m["入車時間_秒"])
+                        for m in mountain_info
+                        if m.get("入車時間_秒") is not None
+                    }
+                    self._deadline_unknown_yamas = {
+                        int(m["山通番"])
+                        for m in mountain_info
+                        if m.get("締め切り_秒") is None
+                    }
+                    self._deadline_exceeded_map = {}
+                    main_lane_start_secs = int(working_lane_end_times.get(PROC_MAIN, 0) or 0) or None
+                    relief_lane_start_secs = int(working_lane_end_times.get(PROC_RELIEF, 0) or 0) or None
+                    main_limit_end_secs = max(
+                        (int(value) for value in deadline_map.values() if value is not None),
+                        default=None,
+                    )
 
                     # 現在の工程割当（山単位）から、明細行をメイン/リリーフに分ける。
                     main_yamas = set(
@@ -1423,6 +1442,7 @@ class App(ctk.CTk):
                         "work_map": work_map,
                         "deadline_map": deadline_map,
                         "start_floor_map": start_floor_map,
+                        "latest_start_map": latest_start_map,
                     }
 
                     # 動作確認用ログ（ON時のみ）。
@@ -1444,12 +1464,22 @@ class App(ctk.CTk):
                         work_map=work_map,
                         start_floor_map=start_floor_map,
                         deadline_map=deadline_map,
-                        main_limit_end_secs=None,
+                        main_limit_end_secs=main_limit_end_secs,
                         min_gap_secs=10 * 60,
                         virtual_time_window=None,
-                        lane_start_secs=None,
+                        lane_start_secs=main_lane_start_secs,
+                        relief_lane_start_secs=relief_lane_start_secs,
+                        latest_start_map=latest_start_map,
                     )
                     self.virtual_insert_result = result
+                    if not result.get("inserted", False):
+                        self._battery_exchange_plan_valid = False
+                        messagebox.showwarning(
+                            "バッテリー交換",
+                            "バッテリー交換の時間を確保できません。計画を見直してください",
+                        )
+                        return False
+                    self._battery_exchange_plan_valid = True
 
                     # 動作確認用ログ（ON時のみ）。
                     before_main_yamas = set(int(r.get("山通番", 0)) for r in main_lane_rows)
@@ -1474,6 +1504,13 @@ class App(ctk.CTk):
                     # 時刻は後で 5-5 で更新する。
                     
                     new_mountain_proc_map = {}
+                    overflow_yamas = {
+                        int(yama_no)
+                        for yama_no, proc in self.mountain_proc_map.items()
+                        if str(proc) == PROC_OVERFLOW
+                    }
+                    for yama_no in overflow_yamas:
+                        new_mountain_proc_map[yama_no] = PROC_OVERFLOW
                     
                     # main_lane_rows からメインに配置された山を抽出
                     for r in result.get('main_lane_rows', []):
@@ -1578,6 +1615,11 @@ class App(ctk.CTk):
                     before_mountain_start_times = dict(self.mountain_start_times)
                     schedule_rows = list(result.get("main_schedule_rows", [])) + list(result.get("relief_schedule_rows", []))
                     updated_start_times = dict(self.mountain_start_times)
+                    final_schedule_by_yama = {
+                        int(row["山通番"]): row
+                        for row in schedule_rows
+                        if int(row.get("山通番", 0)) != VIRTUAL_YAMA_NO
+                    }
 
                     for schedule_row in schedule_rows:
                         yama_no = int(schedule_row.get("山通番", 0))
@@ -1588,6 +1630,36 @@ class App(ctk.CTk):
                         updated_start_times[yama_no] = start_hhmm
 
                     self.mountain_start_times = updated_start_times
+                    final_deadline_exceeded_map = {}
+                    final_deadline_unknown_yamas = set()
+                    final_end_by_yama = {
+                        int(row["山通番"]): int(row["end_secs"])
+                        for row in schedule_rows
+                        if int(row.get("山通番", 0)) != VIRTUAL_YAMA_NO
+                        and row.get("end_secs") is not None
+                        and not pd.isna(row.get("end_secs"))
+                    }
+                    for mountain in mountain_info:
+                        yama_no = int(mountain["山通番"])
+                        deadline_secs = deadline_map.get(yama_no)
+                        end_secs = final_end_by_yama.get(yama_no)
+                        if end_secs is None:
+                            start_value = updated_start_times.get(yama_no, "")
+                            start_secs = _to_operational_timeline_secs(_time_to_seconds(start_value))
+                            work_secs = work_map.get(yama_no)
+                            if start_secs is not None and work_secs is not None:
+                                end_secs = _calc_work_end_with_breaks(int(start_secs), int(work_secs))
+                        if deadline_secs is None or end_secs is None:
+                            final_deadline_unknown_yamas.add(yama_no)
+                            final_deadline_exceeded_map[yama_no] = True
+                        else:
+                            final_deadline_exceeded_map[yama_no] = int(end_secs) > int(deadline_secs)
+                    self._deadline_exceeded_map = final_deadline_exceeded_map
+                    self._deadline_unknown_yamas = final_deadline_unknown_yamas
+                    if not self.mountain_proc.empty and "山通番" in self.mountain_proc.columns:
+                        self.mountain_proc["締切超過"] = self.mountain_proc["山通番"].map(
+                            lambda y: bool(final_deadline_exceeded_map.get(int(y), True))
+                        )
 
                     if not self.mountain_proc.empty and "山通番" in self.mountain_proc.columns and "実開始時間" in self.mountain_proc.columns:
                         self.mountain_proc["実開始時間"] = self.mountain_proc["山通番"].map(
@@ -1791,6 +1863,17 @@ class App(ctk.CTk):
         - SPOアップロード用.xlsx → SPO監視フォルダ（Power Automate監視対象）
         - 履歴・未ヒットCSV → ローカル固定フォルダ（トリガー対象外）
         """
+        if not getattr(self, "_battery_exchange_plan_valid", True):
+            messagebox.showwarning(
+                "バッテリー交換",
+                "バッテリー交換の計画が確定していないため、Excel出力できません。計画を再計算してください。",
+            )
+            return
+
+        battery_exchange_enabled = bool(
+            getattr(getattr(self, "enable_battery_change", None), "get", lambda: False)()
+        )
+
         # 出力先を分離
         dirs = resolve_spo_output_dirs(self.export_dir)
         
@@ -1810,8 +1893,12 @@ class App(ctk.CTk):
                 self.mountain_proc["山通番"].astype(int),
                 self.mountain_proc["照合追加180秒"].fillna(False).astype(bool)
             ))
-        deadline_exceeded_map = {}
-        if self.mountain_proc is not None and not self.mountain_proc.empty and "締切超過" in self.mountain_proc.columns:
+        deadline_exceeded_map = (
+            getattr(self, "_deadline_exceeded_map", {})
+            if battery_exchange_enabled
+            else {}
+        )
+        if not deadline_exceeded_map and self.mountain_proc is not None and not self.mountain_proc.empty and "締切超過" in self.mountain_proc.columns:
             deadline_exceeded_map = dict(zip(
                 self.mountain_proc["山通番"].astype(int),
                 self.mountain_proc["締切超過"].fillna(False).astype(bool)
@@ -1824,6 +1911,7 @@ class App(ctk.CTk):
             overflow_yamas=overflow_yamas,
             inspection_delay_map=delay_map,
             deadline_exceeded_map=deadline_exceeded_map,
+            deadline_unknown_yamas=getattr(self, "_deadline_unknown_yamas", set()) if battery_exchange_enabled else set(),
         )
         master_df = pd.DataFrame()
         try:
@@ -1833,7 +1921,12 @@ class App(ctk.CTk):
             unmatched_path = Path(dirs["unmatched_dir"]) / "SPOアップロード用_未ヒット一覧.csv"
             # ここでは本計算済みの mountain_start_times を使う。
             # attach_pickup_start_time は、開始時間が空の行だけを後段で補完するフォールバック。
-            spo_df = attach_pickup_start_time(spo_df, master_df, unmatched_csv_path=unmatched_path)
+            spo_df = attach_pickup_start_time(
+                spo_df,
+                master_df,
+                unmatched_csv_path=unmatched_path,
+                allow_missing_start_fallback=not battery_exchange_enabled,
+            )
         except Exception:
             pass
         # Power Apps 表示用: GroupedData の各パレットに入車時間を書き込む。
