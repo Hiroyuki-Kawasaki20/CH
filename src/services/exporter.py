@@ -294,6 +294,7 @@ def build_spo_export_df(
     overflow_yamas: Optional[Set[int]] = None,
     inspection_delay_map: Optional[Dict[int, bool]] = None,
     deadline_exceeded_map: Optional[Dict[int, bool]] = None,
+    deadline_unknown_yamas: Optional[Set[int]] = None,
 ) -> pd.DataFrame:
     """SPOアップロード用の1山=1行DataFrame"""
     if mountain_start_times is None:
@@ -304,6 +305,8 @@ def build_spo_export_df(
         inspection_delay_map = {}
     if deadline_exceeded_map is None:
         deadline_exceeded_map = {}
+    if deadline_unknown_yamas is None:
+        deadline_unknown_yamas = set()
     cols_out = [
         "タイトル", "工程", "groupdata", "GroupedData",
         "Max移動工数", "グループ番号", "パレット数", "引取工数",
@@ -392,7 +395,7 @@ def build_spo_export_df(
             "済": "", "実施者": "", "順番": 0,
             "照合日": "", "照合済": "", "割込み作業名": "",
             "更新日時": now_iso, "登録日時": now_iso,
-            "締切超過": bool(deadline_exceeded_map.get(int(yama), False)),
+            "締切超過": bool(deadline_exceeded_map.get(int(yama), False) or int(yama) in deadline_unknown_yamas),
         })
     out = pd.DataFrame(rows, columns=cols_out)
     out["締切超過"] = out["締切超過"].fillna(False).astype(bool)
@@ -540,6 +543,7 @@ def attach_pickup_start_time(
     spo_df: pd.DataFrame,
     master_df: pd.DataFrame,
     unmatched_csv_path: Optional[Path] = None,
+    allow_missing_start_fallback: bool = True,
 ) -> pd.DataFrame:
     """GroupedDataから入車時間マスタを参照して引取開始時間を付与"""
     if spo_df is None or spo_df.empty:
@@ -662,7 +666,7 @@ def attach_pickup_start_time(
         existing = str(out.at[idx, "引取開始時間"]) if "引取開始時間" in out.columns else ""
         if existing and existing.strip() and existing.strip() != "nan" and ":" in existing:
             continue
-        if best_time and (not existing or pd.isna(existing) or existing.strip() in ("", "nan")):
+        if allow_missing_start_fallback and best_time and (not existing or pd.isna(existing) or existing.strip() in ("", "nan")):
             out.at[idx, "引取開始時間"] = _to_display_hhmm_24h(best_time)
 
     if unmatched_csv_path is not None and unmatched_rows:

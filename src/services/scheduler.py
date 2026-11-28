@@ -249,6 +249,8 @@ def _select_first_gap_insertion(
                 "insert_index": int(gap["insert_index"]),
                 "start_secs": int(start_secs),
                 "end_secs": int(end_secs),
+                "gap_start_secs": int(gap["gap_start_secs"]),
+                "gap_end_secs": int(gap["gap_end_secs"]),
                 "mode": "gap",
             }
 
@@ -319,6 +321,7 @@ def _evacuate_existing_mountains_to_relief(
     start_floor_map: Dict[int, int],
     main_limit_end_secs: Optional[int],
     lane_start_secs: Optional[int] = None,
+    relief_lane_start_secs: Optional[int] = None,
 ) -> dict:
     """リリーフ退避: メイン上限超過分を既存山だけ後ろから移す。"""
     current_main = list(main_lane_rows)
@@ -331,7 +334,7 @@ def _evacuate_existing_mountains_to_relief(
             "relief_lane_rows": current_relief,
             "evacuated_rows": evacuated_rows,
             "main_schedule_rows": _build_lane_schedule_rows(current_main, work_map, start_floor_map, lane_start_secs),
-            "relief_schedule_rows": _build_lane_schedule_rows(current_relief, work_map, start_floor_map, lane_start_secs),
+            "relief_schedule_rows": _build_lane_schedule_rows(current_relief, work_map, start_floor_map, relief_lane_start_secs if relief_lane_start_secs is not None else lane_start_secs),
             "main_over_limit": False,
         }
 
@@ -358,7 +361,12 @@ def _evacuate_existing_mountains_to_relief(
         current_relief.insert(0, moved_row)
 
     main_schedule_rows = _build_lane_schedule_rows(current_main, work_map, start_floor_map, lane_start_secs)
-    relief_schedule_rows = _build_lane_schedule_rows(current_relief, work_map, start_floor_map, lane_start_secs)
+    relief_schedule_rows = _build_lane_schedule_rows(
+        current_relief,
+        work_map,
+        start_floor_map,
+        relief_lane_start_secs if relief_lane_start_secs is not None else lane_start_secs,
+    )
     final_end = int(main_schedule_rows[-1]["end_secs"]) if main_schedule_rows else int(
         lane_start_secs if lane_start_secs is not None else min(_SHIFT_START_SECS)
     )
@@ -408,102 +416,175 @@ def insert_virtual_mountain_into_lane(
     min_gap_secs: int = 10 * 60,
     virtual_time_window: Optional[Tuple[int, int]] = None,
     lane_start_secs: Optional[int] = None,
+    relief_lane_start_secs: Optional[int] = None,
+    latest_start_map: Optional[Dict[int, int]] = None,
+    baseline_schedule_map: Optional[Dict[int, dict]] = None,
 ) -> dict:
-    """共通部品: 独立1山をメイン工程へ差し込み、必要ならリリーフ退避まで行う。"""
-    # ===== 前準備（入力データの複製と仮想山パラメータ確定） =====
-    current_main = [dict(r) for r in main_lane_rows]
-    current_relief = [dict(r) for r in (relief_lane_rows or [])]
+    """Insert a virtual mountain only when the resulting plan preserves constraints."""
+    current_main = [dict(row) for row in main_lane_rows]
+    current_relief = [dict(row) for row in (relief_lane_rows or [])]
     virtual = dict(virtual_row)
     virtual_yama_no = int(virtual.get("山通番", -1))
-
     local_work_map = dict(work_map)
     local_start_floor_map = dict(start_floor_map)
     local_deadline_map = dict(deadline_map)
+    local_work_map.setdefault(virtual_yama_no, int(virtual.get("引取工数_秒", 0) or 0))
+    local_start_floor_map.setdefault(virtual_yama_no, int(virtual.get("開始時間_秒", 0) or 0))
+    local_deadline_map.setdefault(virtual_yama_no, virtual.get("締め切り_秒"))
 
-    if virtual_yama_no not in local_work_map:
-        local_work_map[virtual_yama_no] = int(virtual.get("引取工数_秒", 0) or 0)
-    if virtual_yama_no not in local_start_floor_map:
-        local_start_floor_map[virtual_yama_no] = int(virtual.get("開始時間_秒", 0) or 0)
-    if virtual_yama_no not in local_deadline_map:
-        local_deadline_map[virtual_yama_no] = virtual.get("締め切り_秒", None)
+    relief_start = relief_lane_start_secs if relief_lane_start_secs is not None else lane_start_secs
+    baseline_main = _build_lane_schedule_rows(current_main, local_work_map, local_start_floor_map, lane_start_secs)
+    baseline_relief = _build_lane_schedule_rows(current_relief, local_work_map, local_start_floor_map, relief_start)
+    earliest_main_start = min((int(row["start_secs"]) for row in baseline_main), default=None)
+    virtual_floor = int(local_start_floor_map[virtual_yama_no])
+    if earliest_main_start is not None:
+        virtual_floor = max(virtual_floor, earliest_main_start)
+    local_start_floor_map[virtual_yama_no] = virtual_floor
 
-    virtual_work_secs = int(local_work_map.get(virtual_yama_no, 0))
-    virtual_floor_secs = int(local_start_floor_map.get(virtual_yama_no, 0))
-
-    # ===== 隙間探索（10分以上の空きへ先に差し込む） =====
-    current_schedule = _build_lane_schedule_rows(current_main, local_work_map, local_start_floor_map, lane_start_secs)
-
-    # 仮想山は「始業前の準備時間」ではなく、既存山の実作業開始以降にのみ入れる。
-    # そのため、現在スケジュール済みの既存山のうち最も早い実開始時刻を
-    # 仮想山の開始下限として採用する。
-    # current_schedule が空なら既存下限をそのまま使い、安全側に倒す。
-    earliest_main_start_secs = min(
-        (int(item.get("start_secs", 0)) for item in current_schedule),
-        default=None,
-    )
-    if earliest_main_start_secs is not None:
-        virtual_floor_secs = max(int(virtual_floor_secs), int(earliest_main_start_secs))
-        # gap/push の両経路で同じ下限を使うため、start_floor_map 側にも反映する。
-        local_start_floor_map[virtual_yama_no] = int(virtual_floor_secs)
-
-    gaps = _find_insertable_gaps(current_schedule, int(min_gap_secs), lane_start_secs)
+    gaps = _find_insertable_gaps(baseline_main, int(min_gap_secs), lane_start_secs)
     gap_plan = _select_first_gap_insertion(
         gaps=gaps,
-        virtual_work_secs=virtual_work_secs,
-        virtual_start_floor_secs=virtual_floor_secs,
+        virtual_work_secs=local_work_map[virtual_yama_no],
+        virtual_start_floor_secs=virtual_floor,
         virtual_time_window=virtual_time_window,
     )
-
-    if gap_plan is not None:
-        insert_index = int(gap_plan["insert_index"])
-        insert_mode = str(gap_plan.get("mode", "gap"))
-    else:
-        # ===== 押し込み（締切余裕が最大の位置を選ぶ） =====
-        push_plan = _select_push_insertion_by_deadline_margin(
-            main_lane_rows=current_main,
-            virtual_row=virtual,
-            virtual_yama_no=virtual_yama_no,
-            work_map=local_work_map,
-            start_floor_map=local_start_floor_map,
-            deadline_map=local_deadline_map,
-            lane_start_secs=lane_start_secs,
-        )
-        insert_index = int(push_plan["insert_index"])
-        insert_mode = str(push_plan.get("mode", "push"))
-
-    current_main.insert(insert_index, virtual)
-
-    # ===== リリーフ退避（メイン上限超過なら既存山のみ移動） =====
-    evac = _evacuate_existing_mountains_to_relief(
+    push_plan = _select_push_insertion_by_deadline_margin(
         main_lane_rows=current_main,
-        relief_lane_rows=current_relief,
+        virtual_row=virtual,
         virtual_yama_no=virtual_yama_no,
         work_map=local_work_map,
         start_floor_map=local_start_floor_map,
-        main_limit_end_secs=main_limit_end_secs,
+        deadline_map=local_deadline_map,
         lane_start_secs=lane_start_secs,
     )
-
-    # ===== リリーフ再検証（移した山の締切達成可否を確認） =====
-    relief_checks = _revalidate_relief_deadlines(
-        relief_schedule_rows=evac["relief_schedule_rows"],
-        deadline_map=local_deadline_map,
+    candidates = []
+    if gap_plan is not None:
+        candidates.append((int(gap_plan["insert_index"]), str(gap_plan.get("mode", "gap")), gap_plan))
+    preferred_index = int(push_plan["insert_index"])
+    candidates.extend(
+        (index, str(push_plan.get("mode", "push")), None)
+        for index in [preferred_index] + [i for i in range(len(current_main) + 1) if i != preferred_index]
     )
 
-    return {
-        "inserted": True,
-        "insert_mode": insert_mode,
-        "insert_index": int(insert_index),
-        "virtual_yama_no": int(virtual_yama_no),
-        "main_lane_rows": evac["main_lane_rows"],
-        "relief_lane_rows": evac["relief_lane_rows"],
-        "main_schedule_rows": evac["main_schedule_rows"],
-        "relief_schedule_rows": evac["relief_schedule_rows"],
-        "evacuated_existing_rows": evac["evacuated_rows"],
-        "main_over_limit": bool(evac["main_over_limit"]),
-        "relief_deadline_checks": relief_checks,
-    }
+    baseline_lateness = {}
+    baseline_end = {}
+    baseline_start_lateness = {}
+    latest_start_map = latest_start_map or {}
+    baseline_schedule_provided = baseline_schedule_map is not None
+    baseline_schedule_map = baseline_schedule_map or {}
+    existing_yamas = {int(row["山通番"]) for row in current_main + current_relief}
+    if baseline_schedule_provided and any(
+        baseline_schedule_map.get(yama_no, {}).get("start_secs") is None
+        or baseline_schedule_map.get(yama_no, {}).get("end_secs") is None
+        for yama_no in existing_yamas
+    ):
+        return {
+            "inserted": False,
+            "insert_mode": None,
+            "insert_index": None,
+            "virtual_yama_no": virtual_yama_no,
+            "main_lane_rows": current_main,
+            "relief_lane_rows": current_relief,
+            "main_schedule_rows": baseline_main,
+            "relief_schedule_rows": baseline_relief,
+            "evacuated_existing_rows": [],
+            "main_over_limit": False,
+            "relief_deadline_checks": _revalidate_relief_deadlines(baseline_relief, local_deadline_map),
+        }
+    for row in baseline_main + baseline_relief:
+        yama_no = int(row["山通番"])
+        actual_baseline = baseline_schedule_map.get(yama_no, {})
+        baseline_start_secs = int(actual_baseline.get("start_secs", row["start_secs"]))
+        baseline_end_secs = int(actual_baseline.get("end_secs", row["end_secs"]))
+        deadline = local_deadline_map.get(yama_no)
+        baseline_end[yama_no] = baseline_end_secs
+        baseline_lateness[yama_no] = max(0, baseline_end_secs - int(deadline)) if deadline is not None else 0
+        latest_start = latest_start_map.get(yama_no)
+        baseline_start_lateness[yama_no] = (
+            max(0, baseline_start_secs - int(latest_start)) if latest_start is not None else 0
+        )
 
+    for insert_index, insert_mode, selected_gap in candidates:
+        candidate_main = list(current_main)
+        candidate_main.insert(insert_index, virtual)
+        result = _evacuate_existing_mountains_to_relief(
+            main_lane_rows=candidate_main,
+            relief_lane_rows=current_relief,
+            virtual_yama_no=virtual_yama_no,
+            work_map=local_work_map,
+            start_floor_map=local_start_floor_map,
+            main_limit_end_secs=main_limit_end_secs,
+            lane_start_secs=lane_start_secs,
+            relief_lane_start_secs=relief_start,
+        )
+        if result["main_over_limit"]:
+            continue
+        final_rows = result["main_schedule_rows"] + result["relief_schedule_rows"]
+        final_by_yama = {int(row["山通番"]): row for row in final_rows}
+        virtual_schedule = final_by_yama.get(virtual_yama_no)
+        if virtual_schedule is None:
+            continue
+        if virtual_time_window is not None:
+            window_start, window_end = map(int, virtual_time_window)
+            if int(virtual_schedule["start_secs"]) < window_start or int(virtual_schedule["end_secs"]) > window_end:
+                continue
+        if selected_gap is not None and (
+            int(virtual_schedule["start_secs"]) < int(selected_gap["gap_start_secs"])
+            or int(virtual_schedule["end_secs"]) > int(selected_gap["gap_end_secs"])
+        ):
+            continue
+
+        valid = True
+        for row in final_rows:
+            yama_no = int(row["山通番"])
+            if yama_no == virtual_yama_no:
+                continue
+            deadline = local_deadline_map.get(yama_no)
+            if deadline is None:
+                if int(row["end_secs"]) > baseline_end.get(yama_no, int(row["end_secs"])):
+                    valid = False
+                    break
+            else:
+                lateness = max(0, int(row["end_secs"]) - int(deadline))
+                if lateness > baseline_lateness.get(yama_no, 0):
+                    valid = False
+                    break
+            latest_start = latest_start_map.get(yama_no)
+            if latest_start is not None:
+                start_lateness = max(0, int(row["start_secs"]) - int(latest_start))
+                if start_lateness > baseline_start_lateness.get(yama_no, 0):
+                    valid = False
+                    break
+        if not valid:
+            continue
+
+        return {
+            "inserted": True,
+            "insert_mode": insert_mode,
+            "insert_index": insert_index,
+            "virtual_yama_no": virtual_yama_no,
+            "main_lane_rows": result["main_lane_rows"],
+            "relief_lane_rows": result["relief_lane_rows"],
+            "main_schedule_rows": result["main_schedule_rows"],
+            "relief_schedule_rows": result["relief_schedule_rows"],
+            "evacuated_existing_rows": result["evacuated_rows"],
+            "main_over_limit": False,
+            "relief_deadline_checks": _revalidate_relief_deadlines(result["relief_schedule_rows"], local_deadline_map),
+        }
+
+    return {
+        "inserted": False,
+        "insert_mode": None,
+        "insert_index": None,
+        "virtual_yama_no": virtual_yama_no,
+        "main_lane_rows": current_main,
+        "relief_lane_rows": current_relief,
+        "main_schedule_rows": baseline_main,
+        "relief_schedule_rows": baseline_relief,
+        "evacuated_existing_rows": [],
+        "main_over_limit": False,
+        "relief_deadline_checks": _revalidate_relief_deadlines(baseline_relief, local_deadline_map),
+    }
 
 def aggregate_proc_details_to_mountains(
     proc_details: pd.DataFrame,
@@ -670,6 +751,7 @@ def _mountain_context(proc_details: pd.DataFrame, master_df: pd.DataFrame) -> Tu
         deadline_secs = None
         start_time_secs = None
         prev_arrival_floor_secs = None
+        latest_start_secs = None
 
         for _, row in sub.iterrows():
             _dest_raw = str(row.get("納入先", "")).strip()
@@ -706,6 +788,7 @@ def _mountain_context(proc_details: pd.DataFrame, master_df: pd.DataFrame) -> Tu
 
             set_flag = bool(set_flag_map.get((lookup_vendor, order2), False))
             shift_idx = _shift_index_for_secs(pickup_secs)
+            latest_start_secs = int(pickup_secs) if latest_start_secs is None else min(latest_start_secs, int(pickup_secs))
             strict_deadline = max(0, int(pickup_secs) - PICKUP_DEADLINE_BUFFER_SECS)
             is_first_trip_in_shift = (vendor_shift_first_bin.get((lookup_vendor, shift_idx), "") == order2)
 
@@ -858,6 +941,7 @@ def _mountain_context(proc_details: pd.DataFrame, master_df: pd.DataFrame) -> Tu
                 "引取工数_秒": pick_cost_secs,
                 "締め切り_秒": deadline_secs,
                 "開始時間_秒": int(start_time_secs or 0),
+                "入車時間_秒": latest_start_secs,
             }
         )
         prev_arrival_floor_map[yama_int] = int(prev_arrival_floor_secs or 0)

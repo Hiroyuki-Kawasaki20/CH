@@ -53,12 +53,15 @@ def _app(tmp_path, strict=True):
         mountain_proc=pd.DataFrame(),
         mountain_proc_map={},
         mountain_start_times={},
+        enable_battery_change=SimpleNamespace(get=lambda: False),
         _spo=spo,
     )
     return app, spo
 
 
 def _patch_spo_pipeline(monkeypatch, app, tmp_path):
+    monkeypatch.setattr(gui_module.messagebox, "showwarning", lambda *args, **kwargs: None)
+    monkeypatch.setattr(gui_module.messagebox, "showinfo", lambda *args, **kwargs: None)
     monkeypatch.setattr(gui_module, "resolve_spo_output_dirs", lambda _: {
         "spo_xlsx_dir": str(tmp_path / "spo-watch"),
         "history_dir": str(tmp_path / "history"),
@@ -66,6 +69,106 @@ def _patch_spo_pipeline(monkeypatch, app, tmp_path):
     })
     monkeypatch.setattr(gui_module, "build_spo_export_df", lambda *args, **kwargs: app._spo)
     monkeypatch.setattr(gui_module, "load_pickup_time_master_xlsx", lambda _: pd.DataFrame())
+
+
+def test_battery_exchange_failure_blocks_export_even_after_toggle_off(monkeypatch, tmp_path):
+    app, _ = _app(tmp_path)
+    _patch_spo_pipeline(monkeypatch, app, tmp_path)
+    app.enable_battery_change = SimpleNamespace(get=lambda: False)
+    app._battery_exchange_plan_valid = False
+    calls = []
+    warnings = []
+    monkeypatch.setattr(gui_module, "export_spo_xlsx_staged", lambda *a, **k: calls.append("spo"))
+    monkeypatch.setattr(gui_module, "append_to_spo_history", lambda *a, **k: calls.append("history"))
+    monkeypatch.setattr(gui_module, "export_kanban_xlsx", lambda *a, **k: calls.append("kanban"))
+    monkeypatch.setattr(gui_module.messagebox, "showwarning", lambda title, message: warnings.append(message))
+    monkeypatch.setattr(gui_module.messagebox, "showinfo", lambda *a, **k: None)
+
+    App._auto_export_spo(app)
+
+    assert calls == []
+    assert len(warnings) == 1
+    assert "計画が確定していない" in warnings[0]
+
+
+def test_failed_battery_exchange_assignment_does_not_save_lane_history(monkeypatch):
+    history_calls = []
+    progress = SimpleNamespace(
+        pack=lambda **kwargs: None,
+        start=lambda: None,
+        stop=lambda: None,
+        pack_forget=lambda: None,
+    )
+    app = SimpleNamespace(
+        selections=[{"便名": "KVC", "受入": "", "オーダー": ""}],
+        lane_end_times_history=[{"メイン": 20 * 60 * 60}],
+        selected_history_choice=SimpleNamespace(get=lambda: "最新"),
+        _confirm_previous_lane_end_times=lambda _: True,
+        progress_bar=progress,
+        title=lambda *_: None,
+        update_idletasks=lambda: None,
+        data_mgr=object(),
+        height_cap=SimpleNamespace(get=lambda: 0),
+        mixing_key=SimpleNamespace(get=lambda: ""),
+        master_data=pd.DataFrame(),
+        _route_display_to_internal={},
+        recompute_process_assignment=lambda: False,
+    )
+    monkeypatch.setattr(
+        gui_module,
+        "run_pipeline",
+        lambda *args, **kwargs: (pd.DataFrame(), pd.DataFrame(), [], pd.DataFrame(), None, pd.DataFrame(), {}),
+    )
+    monkeypatch.setattr(App, "recompute_process_assignment", lambda _: False)
+    monkeypatch.setattr(gui_module, "push_lane_end_times", lambda *args: history_calls.append("push"))
+    monkeypatch.setattr(gui_module, "save_lane_end_times_history", lambda *args: history_calls.append("save"))
+
+    App.run(app)
+
+    assert history_calls == []
+
+
+def test_exchange_off_recomputes_deadline_map_from_current_assignment(monkeypatch, tmp_path):
+    app, _ = _app(tmp_path)
+    _patch_spo_pipeline(monkeypatch, app, tmp_path)
+    app._deadline_exceeded_map = {1: True}
+    app.mountain_proc = pd.DataFrame([{"山通番": 1, "締切超過": False}])
+    captured = {}
+    monkeypatch.setattr(
+        gui_module,
+        "build_spo_export_df",
+        lambda *args, **kwargs: captured.update(kwargs) or app._spo,
+    )
+    monkeypatch.setattr(gui_module, "export_spo_xlsx_staged", lambda *a, **k: str(tmp_path / "out.xlsx"))
+    monkeypatch.setattr(gui_module, "append_to_spo_history", lambda *a, **k: None)
+    monkeypatch.setattr(gui_module.messagebox, "showinfo", lambda *a, **k: None)
+
+    App._auto_export_spo(app)
+
+    assert captured["deadline_exceeded_map"] == {1: False}
+
+
+def test_exchange_export_preserves_existing_overflow_deadline_flag(monkeypatch, tmp_path):
+    app, _ = _app(tmp_path)
+    _patch_spo_pipeline(monkeypatch, app, tmp_path)
+    app.enable_battery_change = SimpleNamespace(get=lambda: True)
+    app.mountain_proc_map = {3: "あふれ"}
+    app.mountain_proc = pd.DataFrame([{"山通番": 3, "締切超過": True}])
+    app._deadline_exceeded_map = {3: True}
+    captured = {}
+    monkeypatch.setattr(
+        gui_module,
+        "build_spo_export_df",
+        lambda *args, **kwargs: captured.update(kwargs) or app._spo,
+    )
+    monkeypatch.setattr(gui_module, "export_spo_xlsx_staged", lambda *a, **k: str(tmp_path / "out.xlsx"))
+    monkeypatch.setattr(gui_module, "append_to_spo_history", lambda *a, **k: None)
+    monkeypatch.setattr(gui_module.messagebox, "showinfo", lambda *a, **k: None)
+
+    App._auto_export_spo(app)
+
+    assert captured["overflow_yamas"] == {3}
+    assert captured["deadline_exceeded_map"] == {3: True}
 
 
 def test_issue129_loss_warns_and_calls_output_functions(monkeypatch, tmp_path):
