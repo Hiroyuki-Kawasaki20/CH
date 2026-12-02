@@ -127,7 +127,7 @@ SPO用Excel自動出力
 - SPO本体Excel:
   - 設定された `export_dir`（利用者が指定するSPO監視フォルダ）
 
-設定・履歴・ローカル出力は `src/utils/user_paths.py` で実行ユーザー領域へ解決します。リポジトリ内の `config/ch_kanban_settings.example.json` は見本であり、通常起動時の実設定ではありません。配置方式別の起動・更新手順は [環境構築手順書.md](環境構築手順書.md) を参照してください。
+設定・履歴・ローカル出力は `src/utils/user_paths.py` で実行ユーザー領域へ解決します。リポジトリ内の `config/ch_kanban_settings.example.json` は見本であり、通常起動時の実設定ではありません。一方、`config/ch_kanban_common_settings.json` は更新担当者が共通配置で管理する業務ルール設定で、サイズ17の2,500mm特例の切替に使用します。配置方式別の起動・更新手順は [環境構築手順書.md](環境構築手順書.md) を参照してください。
 
 ## 6.5 メモリ内管理（セッション期間中）
 
