@@ -76,8 +76,9 @@ from src.services.lane_end_times_history import (
 from src.services.export_validator import verify_export_invariant
 from src.services.export_archive import archive_export, resolve_archive_dir
 from src.utils.normalizer import _normalize_dest_name, _ZEN2HAN_DIGIT_COLON
+from src.utils.common_settings import is_size17_2500mm_exception_enabled
 
-APP_VERSION = "2026-11-27 バッテリー交換後の工程別下限・締切判定を修正（再配置前計画照合）"
+APP_VERSION = "2026-11-27 バッテリー交換後の工程別下限・締切判定を修正（再配置前計画照合）・サイズ17特例切替"
 # ===== CustomTkinter 設定 =====
 ctk.set_appearance_mode("light")
 ctk.set_default_color_theme("blue")
@@ -1225,9 +1226,11 @@ class App(ctk.CTk):
                     "ukeire": ukeire,
                 })
             
+            self.size17_special_enabled = is_size17_2500mm_exception_enabled()
             filtered, expanded, group_results, group_details, s1_summary, s1_details, _lane_end_times = run_pipeline(
                 self.data_mgr, converted_selections, self.height_cap.get(), self.mixing_key.get(),
                 master_df=self.master_data,
+                size17_special_enabled=self.size17_special_enabled,
                 previous_lane_end_times=previous_lane_end_times,
                 return_lane_end_times=True,
             )
@@ -1302,7 +1305,9 @@ class App(ctk.CTk):
             self.late_relief_warnings = []
             self._battery_exchange_plan_valid = not bool(self.enable_battery_change.get())
             self.all_mountain_details = build_all_mountain_details(
-                self.group_details, self.size1_mixed_details
+                self.group_details,
+                self.size1_mixed_details,
+                getattr(self, "size17_special_enabled", None),
             )
             if self.all_mountain_details is not None and not self.all_mountain_details.empty:
                 # GUI表示用は束ね前の展開明細を保持する。

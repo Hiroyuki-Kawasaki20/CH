@@ -1402,6 +1402,47 @@ class TestSize17InitialPacking:
         # 2500なら3枚が1山に収まる
         assert assign_groups_sequential(heights, cap=SIZE17_MERGE_HEIGHT_CAP) == [1, 1, 1]
 
+    def test_size17_target_hinban_830mm_three_pallets_respects_toggle(self):
+        heights = [830, 830, 830]
+        target_hinbans = ["55112-42010-00", "551124201000", "55112-42010-00"]
+        details = pd.DataFrame({"高さ": heights, "HINBAN": target_hinbans})
+
+        assert sorter_module._assign_size17_groups(details, special_enabled=False) == [1, 1, 2]
+        assert sorter_module._assign_size17_groups(details, special_enabled=True) == [1, 1, 1]
+
+    def test_size17_two_target_hinbans_and_other_hinban_mixing(self):
+        target_mix = pd.DataFrame({
+            "高さ": [830, 830, 830],
+            "HINBAN": ["55112-42010-00", "55112-42020-00", "５５１１２４２０１００"],
+        })
+        target_and_other_mix = pd.DataFrame({
+            "高さ": [830, 830, 830],
+            "HINBAN": ["55112-42010-00", "999999999999", "888888888888"],
+        })
+        other_only = pd.DataFrame({
+            "高さ": [830, 830, 830],
+            "HINBAN": ["999999999999"] * 3,
+        })
+
+        assert sorter_module._assign_size17_groups(target_mix, special_enabled=False) == [1, 1, 2]
+        assert sorter_module._assign_size17_groups(target_mix, special_enabled=True) == [1, 1, 1]
+        assert sorter_module._assign_size17_groups(target_and_other_mix, special_enabled=False) == [1, 1, 2]
+        assert sorter_module._assign_size17_groups(target_and_other_mix, special_enabled=True) == [1, 1, 1]
+        assert sorter_module._assign_size17_groups(other_only, special_enabled=False) == [1, 1, 1]
+
+    def test_size17_late_merge_respects_target_hinban_cap(self):
+        details = pd.DataFrame([
+            {"グループ番号": 1, "入車時間": "13:01", "NONYUHIBIN": "2026062503", "納入先": "KVC", "UKEIRE": "K5", "ストア": "Q9-A-5", "SEBANGO": "716", "サイズ種類": "17", "移動工数": 16.65, "高さ": 830, "HINBAN": "55112-42010-00"},
+            {"グループ番号": 2, "入車時間": "13:01", "NONYUHIBIN": "2026062503", "納入先": "KVC", "UKEIRE": "K5", "ストア": "Q9-A-1", "SEBANGO": "715", "サイズ種類": "17", "移動工数": 16.65, "高さ": 830, "HINBAN": "999999999999"},
+            {"グループ番号": 2, "入車時間": "13:01", "NONYUHIBIN": "2026062503", "納入先": "KVC", "UKEIRE": "K5", "ストア": "Q9-A-2", "SEBANGO": "714", "サイズ種類": "17", "移動工数": 16.65, "高さ": 830, "HINBAN": "888888888888"},
+        ])
+
+        off_result = build_all_mountain_details({"17": details}, pd.DataFrame(), size17_special_enabled=False)
+        on_result = build_all_mountain_details({"17": details}, pd.DataFrame(), size17_special_enabled=True)
+
+        assert off_result["山通番"].nunique() == 2
+        assert on_result["山通番"].nunique() == 1
+
     def test_size17_cap_2500_still_splits_when_over(self):
         from src.models.constants import SIZE17_MERGE_HEIGHT_CAP
         heights = pd.Series([900, 900, 900])          # 合計 2700mm > 2500

@@ -21,6 +21,7 @@ from ..models.constants import (
 from ..utils.normalizer import (
     _normalize_dest_name, _normalize_hhmm, _ZEN2HAN_DIGIT_COLON,
 )
+from ..utils.common_settings import is_size17_2500mm_exception_enabled
 from ..utils.master_map import build_master_map_with_duplicate_warning
 from .bin_time_rules import build_bin_time_map, attach_unit_time_bounds, unit_floor_deadline
 from .process_assigner import _adjust_start_for_breaks, _calc_work_end_with_breaks
@@ -167,6 +168,41 @@ def _add_truck_key_column(df: pd.DataFrame) -> pd.DataFrame:
 # ===== グループ分け（上から順に積む: ファーストフィット） =====
 def _normalize_hinban_text(value) -> str:
     return str(value).strip()
+
+
+def _normalize_size17_hinban(value) -> str:
+    """サイズ17特例判定用に品番の全角数字・ハイフンを正規化する。"""
+    return str(value).strip().translate(_ZEN2HAN_DIGIT_COLON).replace("-", "")
+
+
+_SIZE17_2450MM_EXCEPTION_HINBANS = {"551124201000", "551124202000"}
+
+
+def _assign_size17_groups(details: pd.DataFrame, special_enabled: bool) -> list:
+    """サイズ17を積み、OFF時は対象品番を含む山だけ2450mmを上限にする。"""
+    heights = pd.to_numeric(details["高さ"], errors="coerce").fillna(0.0).astype(float).to_list()
+    hinbans = details.get("HINBAN", pd.Series("", index=details.index)).map(_normalize_size17_hinban)
+    is_target = hinbans.isin(_SIZE17_2450MM_EXCEPTION_HINBANS).to_list()
+    groups = []
+    current_group = 1
+    current_height = 0.0
+    current_has_target = False
+
+    for height, target in zip(heights, is_target):
+        has_target = current_has_target or target
+        cap = float(SIZE17_MERGE_HEIGHT_CAP)
+        if not special_enabled and has_target:
+            cap = float(DEFAULT_HEIGHT_CAP)
+        if current_height > 0 and current_height + height > cap:
+            current_group += 1
+            current_height = 0.0
+            current_has_target = False
+            has_target = target
+            cap = float(DEFAULT_HEIGHT_CAP if (not special_enabled and target) else SIZE17_MERGE_HEIGHT_CAP)
+        groups.append(current_group)
+        current_height += height
+        current_has_target = has_target
+    return groups
 
 
 def assign_groups_sequential(heights: pd.Series, cap: float, max_pallets: Optional[int] = None) -> list:
@@ -510,11 +546,15 @@ def run_pipeline(
     master_df=None,
     previous_lane_end_times: Optional[Dict[str, int]] = None,
     return_lane_end_times: bool = False,
+    size17_special_enabled: Optional[bool] = None,
 ):
     """
     仕分けパイプライン: フィルタリング→展開→グループ化→混載
     data_manager: DataManagerインスタンス
     """
+    if size17_special_enabled is None:
+        size17_special_enabled = is_size17_2500mm_exception_enabled()
+
     filtered = data_manager.filter_shipments(selections)
 
     # パレット単位に展開
@@ -577,9 +617,8 @@ def run_pipeline(
                     elif str(size_type) == SIZE5_TYPE:
                         part_groups = assign_groups_sequential(part["高さ"], cap=height_cap, max_pallets=SIZE5_MAX_PALLETS_PER_YAMA)
                     elif str(size_type) == SIZE17_TYPE:
-                       # サイズ17は全出荷先で高さ2500まで積載可（最大3パレット）。2026/06 Kawasaki氏確認。
-                       # 初回積み付けから2500で積み、2450で不要に山を割らないようにする。
-                       part_groups = assign_groups_sequential(part["高さ"], cap=SIZE17_MERGE_HEIGHT_CAP)
+                        # OFF時は指定2品番を含む山のみ通常上限に戻す。
+                        part_groups = _assign_size17_groups(part, special_enabled=size17_special_enabled)
                     else:
                         part_groups = assign_groups_sequential(part["高さ"], cap=height_cap)
                     group_numbers.loc[part.index] = [g + base_group for g in part_groups]
@@ -1399,9 +1438,13 @@ def _build_size1_mixed(expanded, height_cap, mixing_key, master_df=None, _legacy
     return size1_mixed_summary, size1_mixed_details
 
 
-def _merge_adjacent_size17_mountains(all_df: pd.DataFrame) -> pd.DataFrame:
+def _merge_adjacent_size17_mountains(
+    all_df: pd.DataFrame, size17_special_enabled: Optional[bool] = None
+) -> pd.DataFrame:
     if all_df is None or all_df.empty:
         return all_df
+    if size17_special_enabled is None:
+        size17_special_enabled = is_size17_2500mm_exception_enabled()
     needed = {"山通番", "NONYUHIBIN", "サイズ種類", "高さ", "入車時間"}
     if not needed.issubset(set(all_df.columns)):
         return all_df
@@ -1412,6 +1455,8 @@ def _merge_adjacent_size17_mountains(all_df: pd.DataFrame) -> pd.DataFrame:
     work["_stype"] = work["サイズ種類"].astype(str).str.strip()
     work["_arrival"] = work["入車時間"].astype(str).str.strip()
     work["高さ"] = pd.to_numeric(work["高さ"], errors="coerce").fillna(0.0)
+    hinbans = work.get("HINBAN", pd.Series("", index=work.index)).map(_normalize_size17_hinban)
+    work["_has_size17_2450_target"] = hinbans.isin(_SIZE17_2450MM_EXCEPTION_HINBANS)
 
     stats = {}
     for yama, sub in work.groupby("山通番", sort=True):
@@ -1420,6 +1465,7 @@ def _merge_adjacent_size17_mountains(all_df: pd.DataFrame) -> pd.DataFrame:
         stype_set = {str(v).strip() for v in sub["_stype"].tolist() if str(v).strip()}
         stats[int(yama)] = {
             "height": float(sub["高さ"].sum()),
+            "has_2450_target": bool(sub["_has_size17_2450_target"].any()),
             "nony": (next(iter(nony_set)) if len(nony_set) == 1 else ""),
             "arrival": (next(iter(arrival_set)) if len(arrival_set) == 1 else ""),
             "stype": (next(iter(stype_set)) if len(stype_set) == 1 else ""),
@@ -1441,16 +1487,21 @@ def _merge_adjacent_size17_mountains(all_df: pd.DataFrame) -> pd.DataFrame:
         nxt = int(yamas[i + 1])
         cs = stats[cur]
         ns = stats[nxt]
+        merge_has_target = cs["has_2450_target"] or ns["has_2450_target"]
+        merge_cap = float(SIZE17_MERGE_HEIGHT_CAP)
+        if not size17_special_enabled and merge_has_target:
+            merge_cap = float(DEFAULT_HEIGHT_CAP)
         can_merge = (
             cs["eligible"]
             and ns["eligible"]
             and cs["arrival"]
             and cs["arrival"] == ns["arrival"]
-            and (cs["height"] + ns["height"]) <= float(SIZE17_MERGE_HEIGHT_CAP)
+            and (cs["height"] + ns["height"]) <= merge_cap
         )
         if can_merge:
             merge_map[nxt] = cur
             cs["height"] += ns["height"]
+            cs["has_2450_target"] = merge_has_target
             stats[cur] = cs
         i += 1
 
@@ -1471,7 +1522,11 @@ def _merge_adjacent_size17_mountains(all_df: pd.DataFrame) -> pd.DataFrame:
 
 
 # ===== 全サイズの山を統合 =====
-def build_all_mountain_details(group_details: dict, size1_mixed_details: pd.DataFrame) -> pd.DataFrame:
+def build_all_mountain_details(
+    group_details: dict,
+    size1_mixed_details: pd.DataFrame,
+    size17_special_enabled: Optional[bool] = None,
+) -> pd.DataFrame:
     frames = []
     max_id = 0
 
@@ -1566,7 +1621,7 @@ def build_all_mountain_details(group_details: dict, size1_mixed_details: pd.Data
     all_df["納入先"] = all_df["納入先"].astype(str).str.strip()
     all_df["サイズ種類"] = all_df["サイズ種類"].astype(str).str.strip()
     all_df["NONYUHIBIN"] = all_df["NONYUHIBIN"].astype(str).str.strip().str.translate(_ZEN2HAN_DIGIT_COLON)
-    all_df = _merge_adjacent_size17_mountains(all_df)
+    all_df = _merge_adjacent_size17_mountains(all_df, size17_special_enabled)
     if "山通番" in all_df.columns and not all_df.empty:
         work = all_df.copy()
         work["山通番"] = pd.to_numeric(work["山通番"], errors="coerce").fillna(0).astype(int)
