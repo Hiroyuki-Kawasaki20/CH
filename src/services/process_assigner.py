@@ -861,6 +861,7 @@ def _legacy_assign_processes_by_arrival_time(
     previous_lane_end_times: Optional[Dict[str, int]] = None,
     return_lane_end_times: bool = False,
     front_pack_diag=None,
+    include_internal_times: bool = False,
 ) -> pd.DataFrame:
     """
     入車時間マスタを元に、メイン工程（1人）で間に合うか判定。
@@ -1896,6 +1897,7 @@ def _legacy_assign_processes_by_arrival_time(
                     rr["_end_secs"] = end_secs
                     rr["実終了時間"] = _seconds_to_hhmm(end_secs % 86400)
 
+                rr["_start_secs"] = int(new_start)
                 ddl = mtn_deadline_map.get(yama_no)
                 ddl_for_eval = _deadline_for_eval(ddl, new_start) if ddl is not None else None
                 rr["締切超過"] = bool(
@@ -3008,8 +3010,9 @@ def _legacy_assign_processes_by_arrival_time(
             lane_end_times[lab] = max(int(lane_end_times[lab]), int(end_secs))
 
     out_df = pd.DataFrame(selected_rows).sort_values("山通番").reset_index(drop=True)
-    if "_end_secs" in out_df.columns:
-        out_df = out_df.drop(columns=["_end_secs"])
+    if not include_internal_times:
+        internal_columns = [col for col in ("_start_secs", "_end_secs") if col in out_df.columns]
+        out_df = out_df.drop(columns=internal_columns)
 
     if return_lane_end_times:
         return out_df, lane_end_times
@@ -3022,14 +3025,16 @@ def assign_processes_by_arrival_time(
     previous_lane_end_times: Optional[Dict[str, int]] = None,
     return_lane_end_times: bool = False,
     front_pack_diag=None,
+    include_internal_times: bool = False,
 ) -> pd.DataFrame:
-    """公開エントリ。必要時に工程別終了時刻も返す。"""
+    """公開エントリ。救済用に指定した場合だけ確定済みの内部開始・終了秒を残す。"""
     out_df, lane_end_times = _legacy_assign_processes_by_arrival_time(
         proc_details,
         master_df,
         previous_lane_end_times=previous_lane_end_times,
         return_lane_end_times=True,
         front_pack_diag=front_pack_diag,
+        include_internal_times=include_internal_times,
     )
 
     if return_lane_end_times:

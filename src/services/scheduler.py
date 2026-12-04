@@ -24,18 +24,23 @@ from ..utils.normalizer import _ZEN2HAN_DIGIT_COLON, _normalize_dest_name
 from ..utils.master_map import build_master_map_with_duplicate_warning, resolve_with_ukeire_fallback
 from .process_assigner import (
     _adjust_start_for_breaks,
+    _breaks_for_proc,
     _calc_work_end_with_breaks,
+    _cycle_aware_prev_floor_secs,
     _get_lane_count,
     _get_prev_bin_for_vendor,
     _is_hino_2lane_target,
     _is_truthy_flag,
     _legacy_assign_processes_by_arrival_time,
+    _release_floor_secs,
+    _schedule_work,
     _seconds_to_hhmm,
     _set_flag_main_limit_secs,
     _shift_index_for_secs,
     _shift_start_secs,
     _time_to_seconds,
     _to_operational_timeline_secs,
+    compute_proc_details,
 )
 
 # process_assigner.py の既存値と一致
@@ -653,7 +658,12 @@ def aggregate_proc_details_to_mountains(
     return representative_rows
 
 
-def _mountain_context(proc_details: pd.DataFrame, master_df: pd.DataFrame) -> Tuple[List[dict], Dict[int, int], Dict[int, int], Dict[int, Optional[int]]]:
+def _mountain_context(
+    proc_details: pd.DataFrame,
+    master_df: pd.DataFrame,
+    *,
+    split_candidate: bool = False,
+) -> Tuple[List[dict], Dict[int, int], Dict[int, int], Dict[int, Optional[int]]]:
     """既存式で山ごとの工数/締切/開始下限を構築する。"""
     if proc_details is None or proc_details.empty:
         return [], {}, {}, {}
@@ -662,6 +672,8 @@ def _mountain_context(proc_details: pd.DataFrame, master_df: pd.DataFrame) -> Tu
     df["移動工数"] = pd.to_numeric(df.get("移動工数", np.nan), errors="coerce")
 
     if master_df is None or master_df.empty:
+        if split_candidate:
+            raise ValueError("分割候補の開始下限を確定できません: 入車時間マスタが空です")
         info = []
         prev_floor = {}
         for yama, sub in df.groupby("山通番", sort=True):
@@ -763,6 +775,8 @@ def _mountain_context(proc_details: pd.DataFrame, master_df: pd.DataFrame) -> Tu
             nony = str(row.get("NONYUHIBIN", "")).strip().translate(_ZEN2HAN_DIGIT_COLON)
             order2 = nony[-2:] if len(nony) >= 2 else ""
             if not vendor or not order2:
+                if split_candidate:
+                    raise ValueError("分割候補の開始下限を確定できません: 納入先または便番号が空です")
                 continue
 
             _ukeire = str(row.get("UKEIRE", "")).strip()
@@ -781,9 +795,13 @@ def _mountain_context(proc_details: pd.DataFrame, master_df: pd.DataFrame) -> Tu
                 lookup_vendor = _resolved
             pickup = _pickup or ""
             if not pickup:
+                if split_candidate:
+                    raise ValueError(f"分割候補の開始下限を確定できません: {lookup_vendor} {order2}")
                 continue
             pickup_secs = _to_operational_timeline_secs(_time_to_seconds(pickup))
             if pickup_secs is None:
+                if split_candidate:
+                    raise ValueError(f"分割候補の開始下限を確定できません: {lookup_vendor} {order2}")
                 continue
 
             set_flag = bool(set_flag_map.get((lookup_vendor, order2), False))
@@ -792,7 +810,41 @@ def _mountain_context(proc_details: pd.DataFrame, master_df: pd.DataFrame) -> Tu
             strict_deadline = max(0, int(pickup_secs) - PICKUP_DEADLINE_BUFFER_SECS)
             is_first_trip_in_shift = (vendor_shift_first_bin.get((lookup_vendor, shift_idx), "") == order2)
 
-            if not has_set_flag_col:
+            if split_candidate:
+                if not has_set_flag_col or set_flag or _is_hino_2lane_target(vendor):
+                    raise ValueError(f"分割候補の開始下限を確定できません: 未対応の便 {lookup_vendor} {order2}")
+                if is_first_trip_in_shift:
+                    st = _shift_start_secs(shift_idx) + SHIFT_FIRST_TRIP_BUFFER_SECS
+                    st_prev = 0
+                    try:
+                        first_bin = int(order2)
+                    except ValueError as exc:
+                        raise ValueError(f"分割候補の開始下限を確定できません: {lookup_vendor} {order2}") from exc
+                    prev_bin = _get_prev_bin_for_vendor(
+                        lookup_vendor, first_bin, vendor_bin_numbers, allow_wrap=False, offset=1,
+                    )
+                    prev_pickup = master_map.get((lookup_vendor, prev_bin), "")
+                    prev_secs = _to_operational_timeline_secs(_time_to_seconds(prev_pickup)) if prev_pickup else None
+                    if prev_secs is not None and prev_secs < pickup_secs:
+                        st_prev = prev_secs + _ARRIVAL_BUFFER_SECS
+                else:
+                    try:
+                        current_bin = int(order2)
+                    except ValueError as exc:
+                        raise ValueError(f"分割候補の開始下限を確定できません: {lookup_vendor} {order2}") from exc
+                    bins = vendor_bin_numbers.get(lookup_vendor, [])
+                    if current_bin not in bins or len(bins) < 2:
+                        raise ValueError(f"分割候補の開始下限を確定できません: 前便不明 {lookup_vendor} {order2}")
+                    prev_bin = _get_prev_bin_for_vendor(
+                        lookup_vendor, current_bin, vendor_bin_numbers, allow_wrap=True, offset=1,
+                    )
+                    prev_pickup = master_map.get((lookup_vendor, prev_bin), "")
+                    prev_secs = _to_operational_timeline_secs(_time_to_seconds(prev_pickup)) if prev_pickup else None
+                    if prev_secs is None:
+                        raise ValueError(f"分割候補の開始下限を確定できません: 前便不明 {lookup_vendor} {order2}")
+                    st = _cycle_aware_prev_floor_secs(prev_secs, pickup_secs)
+                    st_prev = st
+            elif not has_set_flag_col:
                 if vendor == "武部":
                     mins = pickup_secs // 60
                     prev_group_time = _get_prev_group_time(vendor, mins)
@@ -949,6 +1001,252 @@ def _mountain_context(proc_details: pd.DataFrame, master_df: pd.DataFrame) -> Tu
     work_map = {m["山通番"]: int(m["引取工数_秒"]) for m in info}
     ddl_map = {m["山通番"]: m.get("締め切り_秒") for m in info}
     return info, prev_arrival_floor_map, work_map, ddl_map
+
+
+def rescue_overflow_splits(
+    display_details: pd.DataFrame,
+    proc_details: pd.DataFrame,
+    assigned: pd.DataFrame,
+    master_df: pd.DataFrame,
+    previous_lane_end_times: Optional[Dict[str, int]],
+    lane_end_times: Dict[str, int],
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, Dict[str, int]]:
+    """通常割当を固定し、2パレットのあふれ山を空き枠だけで救済する。"""
+    display = display_details.copy()
+    details = proc_details.copy()
+    result = assigned.copy()
+    ends = dict(lane_end_times)
+    split_adopted = False
+    exact_times = "_start_secs" in result.columns or "_end_secs" in result.columns
+    if result.empty or details.empty or display.empty:
+        return display, details, result, ends
+    if not details.index.is_unique or not display.index.is_unique:
+        logger.warning("分割救済を見送りました: 明細のインデックスが重複しています")
+        return display, details, result, ends
+
+    identity_cols = ["納入先", "UKEIRE", "NONYUHIBIN", "ストア", "HINBAN"]
+    if not all(c in display.columns and c in details.columns for c in identity_cols):
+        logger.warning("分割救済を見送りました: 明細の対応を確認できません")
+        return display, details, result, ends
+    if result["山通番"].duplicated().any():
+        logger.warning("分割救済を見送りました: 工程割当の山番号が重複しています")
+        return display, details, result, ends
+    if (set(result["山通番"]) != set(details["山通番"])
+            or set(result["山通番"]) != set(display["山通番"])):
+        logger.warning("分割救済を見送りました: 明細と工程割当の山番号が一致しません")
+        return display, details, result, ends
+    if exact_times and not all(col in result.columns for col in ("_start_secs", "_end_secs")):
+        logger.warning("分割救済を見送りました: 内部開始・終了秒が揃っていません")
+        return display, details, result, ends
+
+    def row_key(row):
+        return tuple(str(row[col]).strip() for col in identity_cols)
+
+    def work_for(sub):
+        costs = pd.to_numeric(sub["移動工数"], errors="coerce")
+        if costs.empty or costs.isna().any() or not np.isfinite(costs).all() or (costs < 0).any():
+            return None
+        pal = len(sub)
+        return int(np.round(costs.max() + BASE_ONE_TIME + (pal - 1) * MIDDLE_WORK + pal * BASE_PER_PAL))
+
+    def timeline(value):
+        return _to_operational_timeline_secs(_time_to_seconds(str(value)))
+
+    def scheduled_bounds(row, work):
+        if work is None:
+            return None
+        lane = row["山工程"]
+        if exact_times:
+            values = pd.to_numeric(pd.Series([row["_start_secs"], row["_end_secs"]]), errors="coerce")
+            if (values.isna().any() or not np.isfinite(values).all()
+                    or (values < 0).any() or not values.eq(np.floor(values)).all()):
+                return None
+            start, end = (int(value) for value in values)
+            if (_calc_work_end_with_breaks(start, work, break_times=_breaks_for_proc(lane)) != end
+                    or str(row.get("実開始時間", "")) != _seconds_to_hhmm(start % (24 * 3600))
+                    or str(row.get("実終了時間", "")) != _seconds_to_hhmm(end % (24 * 3600))):
+                return None
+            return start, end
+        start = timeline(row.get("実開始時間", ""))
+        if start is None:
+            return None
+        end = _calc_work_end_with_breaks(start, work, break_times=_breaks_for_proc(lane))
+        if str(row.get("実終了時間", "")) != _seconds_to_hhmm(end % (24 * 3600)):
+            return None
+        # 内部秒を持たない従来の呼び出しでは終了分の上端を使う。
+        return start, end - end % 60 + 59
+
+    def build_lanes(excluded):
+        lanes = {PROC_MAIN: [], PROC_RELIEF: []}
+        for _, row in result.iterrows():
+            yama = int(row["山通番"])
+            if yama == excluded or row["山工程"] == PROC_OVERFLOW:
+                continue
+            lane = row["山工程"]
+            if lane not in lanes:
+                return None
+            sub = details[details["山通番"] == yama]
+            work = work_for(sub)
+            bounds = scheduled_bounds(row, work)
+            if bounds is None or pd.isna(row.get("照合追加180秒")):
+                logger.warning(
+                    "固定山%sの時刻を検証できません: 工程=%s 表示=%s..%s 内部秒=%s..%s 工数=%s",
+                    yama, lane, row.get("実開始時間"), row.get("実終了時間"),
+                    row.get("_start_secs"), row.get("_end_secs"), work,
+                )
+                return None
+            start, end = bounds
+            lanes[lane].append({"existing": True, "山通番": yama, "start": start, "end": end,
+                                "inspection": bool(row["照合追加180秒"])})
+        for lane in lanes:
+            lanes[lane].sort(key=lambda row: row["start"])
+        return lanes
+
+    def find_placement(lanes, jobs):
+        # 2件までの候補を、固定済み作業の前後と両工程へ挿入する。
+        positions = [(lane, pos) for lane in (PROC_MAIN, PROC_RELIEF)
+                     for pos in range(len(lanes[lane]) + 1)]
+        for first in positions:
+            trial = {lane: list(rows) for lane, rows in lanes.items()}
+            trial[first[0]].insert(first[1], jobs[0])
+            second_positions = [(lane, pos) for lane in (PROC_MAIN, PROC_RELIEF)
+                                for pos in range(len(trial[lane]) + 1)]
+            for second in second_positions if len(jobs) == 2 else [None]:
+                ordered = {lane: list(rows) for lane, rows in trial.items()}
+                if second is not None:
+                    ordered[second[0]].insert(second[1], jobs[1])
+                placements = {}
+                valid = True
+                for lane, rows in ordered.items():
+                    prev_end = int((previous_lane_end_times or {}).get(lane, 0) or 0)
+                    inserted_before = False
+                    for index, row in enumerate(rows):
+                        _, _, inspection_delay = _schedule_work(0, index, 0)
+                        inspection = bool(inspection_delay)
+                        earliest = prev_end + inspection_delay
+                        if row.get("existing"):
+                            # 追加山より前の固定山は確定時刻のまま扱う。最終直列化は先頭の開始を
+                            # 分表示から取り直すため、秒付き引継ぎより最大59秒早い場合がある。
+                            if (inspection != row["inspection"]
+                                    or (inserted_before and earliest > row["start"])):
+                                valid = False
+                                break
+                            prev_end = row["end"]
+                            continue
+                        inserted_before = True
+                        start = max(earliest, _release_floor_secs(row))
+                        # 出力が分単位のため、秒を切り上げても成立する場合だけ採用する。
+                        start = ((start + 59) // 60) * 60
+                        start = _adjust_start_for_breaks(start, row["引取工数_秒"],
+                                                         break_times=_breaks_for_proc(lane))
+                        end = _calc_work_end_with_breaks(start, row["引取工数_秒"],
+                                                         break_times=_breaks_for_proc(lane))
+                        deadline = row["締め切り_秒"]
+                        if end > deadline:
+                            valid = False
+                            break
+                        placements[row["山通番"]] = (lane, start, end, inspection)
+                        prev_end = end
+                    if not valid:
+                        break
+                if valid:
+                    return placements
+        return None
+
+    for yama in result.loc[result["山工程"] == PROC_OVERFLOW, "山通番"].tolist():
+        yama = int(yama)
+        sub = details[details["山通番"] == yama]
+        visible = display[display["山通番"] == yama]
+        if len(sub) != 2 or len(visible) != 2:
+            continue
+        mixed_work = work_for(sub)
+        if mixed_work is None:
+            logger.warning("山%sの分割救済を見送りました: 工数を確定できません", yama)
+            continue
+        if ("サイズ種類" not in sub.columns
+                or sub["サイズ種類"].astype(str).str.strip().eq("17").any()
+                or sub["納入先"].map(_normalize_dest_name).eq("武部").any()):
+            logger.info("山%sの分割救済を見送りました: 未対応のサイズまたは納入先です", yama)
+            continue
+        detail_keys = [row_key(row) for _, row in sub.iterrows()]
+        display_keys = [row_key(row) for _, row in visible.iterrows()]
+        if len(set(detail_keys)) != 2 or set(detail_keys) != set(display_keys):
+            continue
+        new_yama = int(max(result["山通番"].max(), details["山通番"].max())) + 1
+        trial_details = sub.copy()
+        trial_details.iloc[1, trial_details.columns.get_loc("山通番")] = new_yama
+        try:
+            jobs, job_prev_floors, _, _ = _mountain_context(trial_details, master_df, split_candidate=True)
+            mixed, mixed_prev_floors, _, _ = _mountain_context(sub, master_df, split_candidate=True)
+        except ValueError as exc:
+            logger.warning("山%sの分割救済を見送りました: %s", yama, exc)
+            continue
+        if (len(jobs) != 2 or any(job["締め切り_秒"] is None for job in jobs)
+                or jobs[0]["締め切り_秒"] == jobs[1]["締め切り_秒"]):
+            continue
+        for job in jobs:
+            job["開始時間_秒"] = max(job["開始時間_秒"], job_prev_floors[job["山通番"]])
+        for job in mixed:
+            job["開始時間_秒"] = max(job["開始時間_秒"], mixed_prev_floors[job["山通番"]])
+        lanes = build_lanes(yama)
+        if lanes is None:
+            logger.warning("山%sの分割救済を見送りました: 確定済み工程を検証できません", yama)
+            continue
+        placements = find_placement(lanes, mixed)
+        splitting = placements is None
+        if splitting:
+            placements = find_placement(lanes, jobs)
+        if placements is None:
+            logger.info("山%sの分割救済を見送りました: 両山が締切内に入る空き枠がありません", yama)
+            continue
+
+        remaining_overflow = result[(result["山工程"] == PROC_OVERFLOW) & (result["山通番"] != yama)]
+        overflow_end = 0
+        if not remaining_overflow.empty:
+            target = result.loc[result["山通番"] == yama].iloc[0]
+            target_bounds = scheduled_bounds(target, mixed_work)
+            if target_bounds is None:
+                logger.warning("山%sの分割救済を見送りました: あふれ工程の時刻を確定できません", yama)
+                continue
+            overflow_end = int(ends.get(PROC_OVERFLOW, 0) or 0)
+            remaining_bounds = [
+                scheduled_bounds(row, work_for(details[details["山通番"] == int(row["山通番"])]))
+                for _, row in remaining_overflow.iterrows()
+            ]
+            if (any(bounds is None for bounds in remaining_bounds)
+                    or overflow_end < max([target_bounds[1]] + [
+                        bounds[1] for bounds in remaining_bounds if bounds is not None
+                    ])):
+                logger.warning("山%sの分割救済を見送りました: あふれ工程の終了秒を確定できません", yama)
+                continue
+
+        if splitting:
+            moved_key = detail_keys[1]
+            detail_index = sub.index[1]
+            visible_index = next(index for index, row in visible.iterrows() if row_key(row) == moved_key)
+            details.loc[detail_index, "山通番"] = new_yama
+            display.loc[visible_index, "山通番"] = new_yama
+            split_adopted = True
+        original = result.loc[result["山通番"] == yama].iloc[0].to_dict()
+        result = result[result["山通番"] != yama].copy()
+        rows = []
+        for number, (lane, start, end, inspection) in placements.items():
+            row = original.copy()
+            row.update({"山通番": number, "山工程": lane,
+                        "実開始時間": _seconds_to_hhmm(start % (24 * 3600)),
+                        "実終了時間": _seconds_to_hhmm(end % (24 * 3600)),
+                        "照合追加180秒": inspection, "締切超過": False, "前倒し": False})
+            if exact_times:
+                row.update({"_start_secs": start, "_end_secs": end})
+            rows.append(row)
+            ends[lane] = max(int(ends.get(lane, 0) or 0), end)
+        ends[PROC_OVERFLOW] = overflow_end
+        result = pd.concat([result, pd.DataFrame(rows)], ignore_index=True).sort_values("山通番").reset_index(drop=True)
+        if splitting:
+            logger.info("山%sの分割救済を採用しました: 山%s", yama, new_yama)
+        else:
+            logger.info("山%sを混載のまま再配置しました: %s", yama, placements)
+    return display, compute_proc_details(details) if split_adopted else details, result, ends
 
 
 def _build_bin_clusters(

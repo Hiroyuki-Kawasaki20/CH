@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 
 from src.services.process_assigner import (
+    _breaks_for_proc,
     _calc_work_end_with_breaks,
     _time_to_seconds,
     assign_processes_by_arrival_time,
@@ -98,3 +99,22 @@ def test_issue36_three_lanes_occur_and_are_serialized_without_overlap():
                 f"[{lane}] 時間重複: 山{y1}(終{e1}秒) > 山{y2}(始{s2}秒) 差{e1 - s2}秒"
             )
             assert s2 >= s1, f"[{lane}] 開始時刻の単調増加違反: 山{y1}→山{y2}"
+
+
+def test_internal_times_preserve_default_output_and_exact_lane_gaps():
+    df, master = _build_three_lane_case()
+    details = compute_proc_details(df)
+    default = assign_processes_by_arrival_time(details, master)
+    exact = assign_processes_by_arrival_time(details, master, include_internal_times=True)
+    pd.testing.assert_frame_equal(exact.drop(columns=["_start_secs", "_end_secs"]), default)
+    work = {int(row["山通番"]): _work_secs(float(row["移動工数"])) for _, row in df.iterrows()}
+    for lane, rows in exact.groupby("山工程"):
+        previous_end = None
+        for _, row in rows.sort_values("_start_secs").iterrows():
+            start, end = int(row["_start_secs"]), int(row["_end_secs"])
+            assert end == _calc_work_end_with_breaks(
+                start, work[int(row["山通番"])], break_times=_breaks_for_proc(lane),
+            )
+            if previous_end is not None:
+                assert start >= previous_end + (180 if row["照合追加180秒"] else 0)
+            previous_end = end

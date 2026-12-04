@@ -58,6 +58,7 @@ from src.services.process_assigner import (
 from src.services.scheduler import (
     cluster_by_store,
     _mountain_context,
+    rescue_overflow_splits,
     insert_virtual_mountain_into_lane,
     aggregate_proc_details_to_mountains,
 )
@@ -78,7 +79,7 @@ from src.services.export_archive import archive_export, resolve_archive_dir
 from src.utils.normalizer import _normalize_dest_name, _ZEN2HAN_DIGIT_COLON
 from src.utils.common_settings import is_size17_2500mm_exception_enabled
 
-APP_VERSION = "2026-11-27 バッテリー交換後の工程別下限・締切判定を修正（再配置前計画照合）・サイズ17特例切替"
+APP_VERSION = "2026-12-04 あふれ混載山の空き枠救済（秒付き引継ぎ対応）・バッテリー交換後の工程別下限・締切判定・サイズ17特例切替"
 # ===== CustomTkinter 設定 =====
 ctk.set_appearance_mode("light")
 ctk.set_default_color_theme("blue")
@@ -1355,7 +1356,23 @@ class App(ctk.CTk):
                     master_df,
                     previous_lane_end_times=working_lane_end_times,
                     return_lane_end_times=True,
+                    include_internal_times=not bool(self.enable_battery_change.get()),
                 )
+                if not self.enable_battery_change.get():
+                    (
+                        split_display, split_details, split_proc, split_lane_ends,
+                    ) = rescue_overflow_splits(
+                        self.all_mountain_details_display, self.proc_details,
+                        self.mountain_proc, master_df, working_lane_end_times, lane_end_times,
+                    )
+                    if not split_display.equals(self.all_mountain_details_display):
+                        base_cols = list(self.all_mountain_details.columns)
+                        self.all_mountain_details_display = split_display
+                        self.proc_details = split_details
+                        self.all_mountain_details = self.proc_details.loc[:, base_cols].copy()
+                        self.proc_details_display = compute_proc_details(self.all_mountain_details_display)
+                    self.mountain_proc = split_proc
+                    lane_end_times = split_lane_ends
                 # 計算結果を一時保存（成功後にpushするため）
                 self._last_lane_end_times = lane_end_times
                 # ⑥ 工程割当結果を作業用変数で保持（確定後にpush）
