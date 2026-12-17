@@ -79,7 +79,7 @@ from src.services.export_archive import archive_export, resolve_archive_dir
 from src.utils.normalizer import _normalize_dest_name, _ZEN2HAN_DIGIT_COLON
 from src.utils.common_settings import is_size17_2500mm_exception_enabled
 
-APP_VERSION = "2026-12-04 あふれ混載山の空き枠救済（秒付き引継ぎ対応）・バッテリー交換後の工程別下限・締切判定・サイズ17特例切替"
+APP_VERSION = "2026-12-04 通常便優先・セット単独山前倒し抑止（秒付き引継ぎ対応）・バッテリー交換後の工程別下限・締切判定・サイズ17特例切替"
 # ===== CustomTkinter 設定 =====
 ctk.set_appearance_mode("light")
 ctk.set_default_color_theme("blue")
