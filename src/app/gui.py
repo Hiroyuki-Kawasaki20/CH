@@ -43,6 +43,9 @@ from src.services.data_loader import (
     parse_ukeire_ch_excel, load_config, save_config, get_export_dir,
     set_flag_value_to_checkbox_mark, checkbox_mark_to_set_flag_value,
 )
+from src.app.order_status import (
+    completed_order_keys, is_order_completed, visible_order_keys,
+)
 from src.services.sorter import (
     run_pipeline, build_all_mountain_details, create_battery_change_mountain,
     compute_basic_groups, compute_mixed_groups, compute_dest_by_mountain,
@@ -79,7 +82,7 @@ from src.services.export_archive import archive_export, resolve_archive_dir
 from src.utils.normalizer import _normalize_dest_name, _ZEN2HAN_DIGIT_COLON
 from src.utils.common_settings import is_size17_2500mm_exception_enabled
 
-APP_VERSION = "2026-12-04 通常便優先・セット単独山前倒し抑止（秒付き引継ぎ対応）・交換後優先順確認・バッテリー交換後の工程別下限・締切判定・サイズ17特例切替"
+APP_VERSION = "2026-12-18 起動中仕分け済みオーダー表示・通常便優先・セット単独山前倒し抑止（秒付き引継ぎ対応）・交換後優先順確認・バッテリー交換後の工程別下限・締切判定・サイズ17特例切替"
 # ===== CustomTkinter 設定 =====
 ctk.set_appearance_mode("light")
 ctk.set_default_color_theme("blue")
@@ -171,6 +174,8 @@ class App(ctk.CTk):
         self.height_cap = tk.IntVar(value=DEFAULT_HEIGHT_CAP)
         self.mixing_key = tk.StringVar(value=DEFAULT_MIXING_KEY)
         self.selections = []
+        self._sorted_order_keys = set()
+        self._order_row_keys = []
         self.filtered = pd.DataFrame()
         self.expanded = pd.DataFrame()
         self.group_results = {}
@@ -443,9 +448,19 @@ class App(ctk.CTk):
                      fg_color=C_STEP2, text_color="white",
                      font=ctk.CTkFont(family="Meiryo UI", size=14, weight="bold"), 
                      anchor="w", corner_radius=6, height=30).pack(fill="x", pady=(0, 4))
-        self._order_count_label = ctk.CTkLabel(left_top, text="0 件", 
-                                               font=self._label_font, text_color=C_NEUTRAL)
-        
+        order_info = ctk.CTkFrame(left_top, fg_color="transparent")
+        order_info.pack(fill="x", pady=(0, 2))
+        self._order_count_label = ctk.CTkLabel(
+            order_info, text="0 件", font=self._label_font, text_color=C_NEUTRAL
+        )
+        self._order_count_label.pack(side="left")
+        ctk.CTkLabel(
+            order_info,
+            text="灰色：この起動中に仕分け済み",
+            font=self._label_font,
+            text_color="#6B7280",
+        ).pack(side="right")
+
         order_frame = ctk.CTkFrame(left_top, fg_color="transparent")
         order_frame.pack(fill="both", expand=True, pady=(0, 6))
         order_sb = tk.Scrollbar(order_frame, orient="vertical")
@@ -986,6 +1001,7 @@ class App(ctk.CTk):
         routes = [self.route_list.get(i) for i in self.route_list.curselection()] or []
         self.receipt_list.delete(0, "end")
         self.order_list.delete(0, "end")
+        self._order_row_keys = []
         if not routes:
             try:
                 self._order_count_label.configure(text="0 件")
@@ -1007,22 +1023,48 @@ class App(ctk.CTk):
             for rc in sorted(receipts_all):
                 self.receipt_list.insert("end", rc)
         orders_all = set()
+        selected_receipts = [self.receipt_list.get(i) for i in self.receipt_list.curselection()]
+        all_receipts = [self.receipt_list.get(i) for i in range(self.receipt_list.size())]
         if self.summary_mode.get():
             for route_info in routes_with_ukeire:
                 orders_all.update(self.data_mgr.get_orders_for_route(route_info["route"], ukeire=route_info.get("ukeire")))
         else:
-            receipts = [self.receipt_list.get(i) for i in self.receipt_list.curselection()]
-            if not receipts:
-                receipts = [self.receipt_list.get(i) for i in range(self.receipt_list.size())]
+            receipts = selected_receipts or all_receipts
             for route_info in routes_with_ukeire:
                 for rc in receipts:
                     orders_all.update(self.data_mgr.get_orders_for_route_receipt(route_info["route"], rc, ukeire=route_info.get("ukeire")))
-        for od in sorted(orders_all, reverse=True):
+        ordered_orders = sorted(orders_all, reverse=True)
+        for od in ordered_orders:
             self.order_list.insert("end", od)
+        self._style_order_rows(
+            ordered_orders, routes_with_ukeire, self.summary_mode.get(),
+            selected_receipts, all_receipts,
+        )
         try:
             self._order_count_label.configure(text=f"{len(orders_all)} 件")
         except Exception:
             pass
+
+    def _style_order_rows(
+        self, orders, routes_with_ukeire, summary_mode, selected_receipts, all_receipts
+    ):
+        self._order_row_keys = []
+        for index, order in enumerate(orders):
+            row_keys = visible_order_keys(
+                self.data_mgr, order, routes_with_ukeire, summary_mode,
+                selected_receipts, all_receipts,
+            )
+            self._order_row_keys.append(row_keys)
+        self._refresh_order_row_styles()
+
+    def _refresh_order_row_styles(self):
+        for index, row_keys in enumerate(self._order_row_keys):
+            completed = is_order_completed(row_keys, self._sorted_order_keys)
+            self.order_list.itemconfigure(
+                index,
+                background="#E5E7EB" if completed else "#FFFFFF",
+                foreground="#6B7280" if completed else "#2B2D42",
+            )
 
     def _set_receipt_section_expanded(self, expanded: bool):
         self._receipt_section_expanded = bool(expanded)
@@ -1068,6 +1110,7 @@ class App(ctk.CTk):
         receipts = [self.receipt_list.get(i) for i in self.receipt_list.curselection()]
         if not receipts:
             return
+        all_receipts = [self.receipt_list.get(i) for i in range(self.receipt_list.size())]
         self.order_list.delete(0, "end")
         # 表示名から route/ukeire を抽出
         routes_with_ukeire = []
@@ -1081,8 +1124,12 @@ class App(ctk.CTk):
         for route_info in routes_with_ukeire:
             for rc in receipts:
                 orders_all.update(self.data_mgr.get_orders_for_route_receipt(route_info["route"], rc, ukeire=route_info.get("ukeire")))
-        for od in sorted(orders_all, reverse=True):
+        ordered_orders = sorted(orders_all, reverse=True)
+        for od in ordered_orders:
             self.order_list.insert("end", od)
+        self._style_order_rows(
+            ordered_orders, routes_with_ukeire, False, receipts, all_receipts
+        )
         try:
             self._order_count_label.configure(text=f"{len(orders_all)} 件")
         except Exception:
@@ -1255,6 +1302,11 @@ class App(ctk.CTk):
             self.progress_bar.pack_forget()
             self.title("CHかんばんセット — 仕分け・セットボード")
             return
+
+        self._sorted_order_keys.update(completed_order_keys(
+            self.data_mgr, converted_selections, processing_succeeded=not filtered.empty
+        ))
+        self._refresh_order_row_styles()
 
         # ⑤ 実行成功時に確定した終了時刻を履歴に push（計算後のみ）
         # self._last_lane_end_times は recompute_process_assignment 内で計算された確定値
