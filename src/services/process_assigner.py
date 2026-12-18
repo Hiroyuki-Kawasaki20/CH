@@ -8,6 +8,7 @@ CHかんばんセット — 工程割当ロジック（メイン工程 / リリ�
 """
 
 from typing import Optional, Dict, List, Tuple
+from datetime import datetime
 import copy
 import logging
 import pandas as pd
@@ -361,19 +362,43 @@ def _pick_next_main_mountain(
         raise ValueError("unscheduled is empty")
 
     with_deadline = [m for m in unscheduled if m.get("締め切り_秒") is not None]
-    if not with_deadline:
-        chosen = sorted(unscheduled, key=lambda x: x["山通番"])[0]
-        return chosen, False
+    if with_deadline:
+        # 同一締切内では山通番で後進（既存動作）
+        primary = sorted(
+            with_deadline,
+            key=lambda x: (
+                _axis_aligned_deadline_secs(x["締め切り_秒"], x.get("開始時間_秒")),
+                x["山通番"],
+            ),
+        )[0]
+    else:
+        primary = min(unscheduled, key=lambda x: x["山通番"])
 
-    # 同一締切内では引取開始時間が早い山を優先
-    # 引取開始時間_秒がない場合は、山通番で後進（既存動作）
-    primary = sorted(
-        with_deadline,
-        key=lambda x: (
-            _axis_aligned_deadline_secs(x["締め切り_秒"], x.get("開始時間_秒")),
-            x["山通番"],
-        ),
-    )[0]
+    # 通常便より遅いセット単独山が主対象になった場合だけ、先行通常便を主対象にする。
+    # 通常便同士の既存締切順や、先行していないセット便の順序は変更しない。
+    if primary.get("セット単独山") and primary.get("セット便入車_秒") is not None:
+        earlier_regular = [
+            m for m in unscheduled
+            if not m.get("セット単独山")
+            and m.get("通常便入車_秒") is not None
+            and int(m["通常便入車_秒"]) < int(primary["セット便入車_秒"])
+        ]
+        if earlier_regular:
+            earlier_regular_with_deadline = [
+                m for m in earlier_regular if m.get("締め切り_秒") is not None
+            ]
+            if earlier_regular_with_deadline:
+                primary = min(
+                    earlier_regular_with_deadline,
+                    key=lambda x: (
+                        _axis_aligned_deadline_secs(
+                            x["締め切り_秒"], x.get("開始時間_秒")
+                        ),
+                        x["山通番"],
+                    ),
+                )
+            else:
+                primary = min(earlier_regular, key=lambda x: x["山通番"])
     primary_work = int(primary["引取工数_秒"])
     primary_deadline = _axis_aligned_deadline_secs(
         primary.get("締め切り_秒"), primary.get("開始時間_秒")
@@ -398,6 +423,16 @@ def _pick_next_main_mountain(
     for cand in unscheduled:
         if int(cand["山通番"]) == int(primary["山通番"]):
             continue
+        if cand.get("セット単独山") and cand.get("セット便入車_秒") is not None:
+            has_earlier_regular = any(
+                not other.get("セット単独山")
+                and other.get("通常便入車_秒") is not None
+                and int(other["通常便入車_秒"]) < int(cand["セット便入車_秒"])
+                for other in unscheduled
+                if int(other["山通番"]) != int(cand["山通番"])
+            )
+            if has_earlier_regular:
+                continue
         cand_work = int(cand["引取工数_秒"])
         cand_deadline = _axis_aligned_deadline_secs(
             cand.get("締め切り_秒"), cand.get("開始時間_秒")
@@ -466,6 +501,16 @@ def _time_to_seconds(hhmm: str) -> Optional[int]:
         return int(hh) * 3600 + int(mm) * 60
     except Exception:
         return None
+
+
+def _arrival_order_secs(nonyuhibin: str, pickup_secs: int) -> int:
+    """便データの日付と入車時刻から、便間比較用の絶対時刻を返す。"""
+    date_text = str(nonyuhibin).strip().translate(_ZEN2HAN_DIGIT_COLON)[:8]
+    try:
+        arrival_date = datetime.strptime(date_text, "%Y%m%d").date()
+    except ValueError:
+        return int(_to_operational_timeline_secs(int(pickup_secs)))
+    return arrival_date.toordinal() * DAY_SECS + int(pickup_secs)
 
 
 def _seconds_to_hhmm(secs: int) -> str:
@@ -999,6 +1044,9 @@ def _legacy_assign_processes_by_arrival_time(
         deadline_secs = None
         start_time_secs = None
         prev_arrival_floor_secs = None
+        regular_arrival_secs = None
+        set_arrival_secs = None
+        has_set_bin = False
         hino_bins_for_mountain: set = set()  # Issue #57
 
         for _, row in sub.iterrows():
@@ -1053,6 +1101,12 @@ def _legacy_assign_processes_by_arrival_time(
                 )
                 continue
             set_flag = bool(set_flag_map.get((lookup_vendor, order2), False))
+            arrival_order_secs = _arrival_order_secs(nony, pickup_secs)
+            if set_flag:
+                has_set_bin = True
+                set_arrival_secs = arrival_order_secs if set_arrival_secs is None else min(set_arrival_secs, arrival_order_secs)
+            else:
+                regular_arrival_secs = arrival_order_secs if regular_arrival_secs is None else min(regular_arrival_secs, arrival_order_secs)
             shift_idx = _shift_index_for_secs(pickup_secs)
             strict_deadline = max(0, int(pickup_secs) - PICKUP_DEADLINE_BUFFER_SECS)
             # 引取開始時間を計算
@@ -1250,6 +1304,9 @@ def _legacy_assign_processes_by_arrival_time(
             "締め切り_秒": deadline_secs,
             "開始時間_秒": start_time_secs,
             "引取開始時間_秒": pickup_start_time_secs,
+            "通常便入車_秒": regular_arrival_secs,
+            "セット便入車_秒": set_arrival_secs,
+            "セット単独山": has_set_bin and regular_arrival_secs is None,
             "日野便番号セット": hino_bins_for_mountain,  # Issue #57
         })
         mtn_prev_arrival_floor_map[yama_int] = int(prev_arrival_floor_secs or 0)
@@ -1542,6 +1599,9 @@ def _legacy_assign_processes_by_arrival_time(
     mtn_deadline_map = {m["山通番"]: m["締め切り_秒"] for m in mountain_info}
     mtn_work_map    = {m["山通番"]: m["引取工数_秒"]  for m in mountain_info}
     mtn_start_floor_map = {m["山通番"]: m.get("開始時間_秒") for m in mountain_info}
+    mtn_regular_arrival_map = {m["山通番"]: m.get("通常便入車_秒") for m in mountain_info}
+    mtn_set_arrival_map = {m["山通番"]: m.get("セット便入車_秒") for m in mountain_info}
+    mtn_set_only_map = {m["山通番"]: bool(m.get("セット単独山")) for m in mountain_info}
     mtn_floor_at_assign = dict(mtn_start_floor_map)  # 前詰めで書き換わる前の元の床
     mtn_hino_bins_map   = {m["山通番"]: m.get("日野便番号セット", set()) for m in mountain_info}  # Issue #57
 
@@ -1840,74 +1900,126 @@ def _legacy_assign_processes_by_arrival_time(
         # 従来はEDF品質保護の復帰(selected_rows[:] = edf_result_clean)が必ず発火し、
         # キーを持つEDF側の行に丸ごと置き換わっていたため露出しなかった。
         # ここでは「キーが既にある行だけ更新する」ガードを外し、常に書き込む。
+        def _row_start_secs(rr: dict):
+            internal_start = rr.get("_start_secs")
+            if internal_start is not None:
+                try:
+                    if not pd.isna(internal_start):
+                        return int(internal_start)
+                except (TypeError, ValueError):
+                    pass
+            return _to_operational_timeline_secs(
+                _time_to_seconds(str(rr.get("実開始時間", "")))
+            )
+
         def _op_start(rr: dict):
-            st = _to_operational_timeline_secs(_time_to_seconds(str(rr.get("実開始時間", ""))))
+            st = _row_start_secs(rr)
             return (st is None, st if st is not None else float("inf"), int(rr.get("山通番", 0)))
 
-        lane_labels = []
-        for rr in target_rows:
-            label = rr.get("山工程")
-            if label not in lane_labels:
-                lane_labels.append(label)
+        def _serialize_lane_overlaps():
 
-        for proc_label in lane_labels:
-            lane_rows = [rr for rr in target_rows if rr.get("山工程") == proc_label]
-            lane_rows.sort(key=_op_start)
-            lane_breaks = _breaks_for_proc(proc_label)
-            prev_end = None
-            valid_idx = 0
-            for rr in lane_rows:
-                current_start = _to_operational_timeline_secs(
-                    _time_to_seconds(str(rr.get("実開始時間", "")))
-                )
-                if current_start is None:
-                    rr["照合追加180秒"] = False
-                    rr["締切超過"] = False
+            lane_labels = []
+            for rr in target_rows:
+                label = rr.get("山工程")
+                if label not in lane_labels:
+                    lane_labels.append(label)
+
+            for proc_label in lane_labels:
+                lane_rows = [rr for rr in target_rows if rr.get("山工程") == proc_label]
+                lane_rows.sort(key=_op_start)
+                lane_breaks = _breaks_for_proc(proc_label)
+                prev_end = int(prev_lane_floor.get(proc_label, 0) or 0) or None
+                valid_idx = 0
+                for rr in lane_rows:
+                    current_start = _row_start_secs(rr)
+                    if current_start is None:
+                        rr["照合追加180秒"] = False
+                        rr["締切超過"] = False
+                        continue
+                    yama_no = int(rr["山通番"])
+                    work_dur = int(mtn_work_map.get(yama_no, 0))
+                    inspection_delay = 180 if (valid_idx >= 2 and valid_idx % 2 == 0) else 0
+                    rr["照合追加180秒"] = bool(inspection_delay)
+
+                    candidate = int(current_start)
+                    if prev_end is not None:
+                        candidate = max(candidate, int(prev_end) + inspection_delay)
+
+                    if candidate > int(current_start):
+                        new_start = int(
+                            _adjust_start_for_breaks(
+                                candidate, work_dur, break_times=lane_breaks
+                            )
+                        )
+                        rr["実開始時間"] = _seconds_to_hhmm(new_start % 86400)
+                        end_secs = int(
+                            _calc_work_end_with_breaks(
+                                new_start, work_dur, break_times=lane_breaks
+                            )
+                        )
+                        rr["_end_secs"] = end_secs
+                        rr["実終了時間"] = _seconds_to_hhmm(end_secs % 86400)
+                    else:
+                        new_start = int(current_start)
+                        end_secs = int(
+                            _calc_work_end_with_breaks(
+                                new_start, work_dur, break_times=lane_breaks
+                            )
+                        )
+                        rr["_end_secs"] = end_secs
+                        rr["実終了時間"] = _seconds_to_hhmm(end_secs % 86400)
+
+                    rr["_start_secs"] = int(new_start)
+                    ddl = mtn_deadline_map.get(yama_no)
+                    ddl_for_eval = _deadline_for_eval(ddl, new_start) if ddl is not None else None
+                    rr["締切超過"] = bool(
+                        ddl is not None
+                        and ddl_for_eval is not None
+                        and int(end_secs) > int(ddl_for_eval)
+                    )
+
+                    prev_end = int(end_secs)
+                    valid_idx += 1
+
+        for _ in range(max(1, len(target_rows) + 1)):
+            _serialize_lane_overlaps()
+            row_by_yama = {int(rr["山通番"]): rr for rr in target_rows}
+            changed = False
+            for set_yama, set_row in row_by_yama.items():
+                if not mtn_set_only_map.get(set_yama):
                     continue
-                yama_no = int(rr["山通番"])
-                work_dur = int(mtn_work_map.get(yama_no, 0))
-                inspection_delay = 180 if (valid_idx >= 2 and valid_idx % 2 == 0) else 0
-                rr["照合追加180秒"] = bool(inspection_delay)
+                set_arrival = mtn_set_arrival_map.get(set_yama)
+                if set_arrival is None:
+                    continue
+                predecessor_ends = []
+                for regular_yama, regular_arrival in mtn_regular_arrival_map.items():
+                    if regular_arrival is None or int(regular_arrival) >= int(set_arrival):
+                        continue
+                    regular_row = row_by_yama.get(int(regular_yama))
+                    if regular_row is None:
+                        continue
+                    regular_end = regular_row.get("_end_secs")
+                    if regular_end is not None:
+                        predecessor_ends.append(int(regular_end))
+                if not predecessor_ends:
+                    continue
+                set_start = _row_start_secs(set_row)
+                priority_floor = max(predecessor_ends)
+                if set_start is None or int(set_start) >= priority_floor:
+                    continue
+                lane = str(set_row.get("山工程", PROC_MAIN))
+                adjusted_start = int(_adjust_start_for_breaks(
+                    priority_floor,
+                    int(mtn_work_map.get(set_yama, 0)),
+                    break_times=_breaks_for_proc(lane),
+                ))
+                set_row["実開始時間"] = _seconds_to_hhmm(adjusted_start % 86400)
+                set_row["_start_secs"] = int(adjusted_start)
+                changed = True
+            if not changed:
+                break
 
-                candidate = int(current_start)
-                if prev_end is not None:
-                    candidate = max(candidate, int(prev_end) + inspection_delay)
-
-                if candidate > int(current_start):
-                    new_start = int(
-                        _adjust_start_for_breaks(
-                            candidate, work_dur, break_times=lane_breaks
-                        )
-                    )
-                    rr["実開始時間"] = _seconds_to_hhmm(new_start % 86400)
-                    end_secs = int(
-                        _calc_work_end_with_breaks(
-                            new_start, work_dur, break_times=lane_breaks
-                        )
-                    )
-                    rr["_end_secs"] = end_secs
-                    rr["実終了時間"] = _seconds_to_hhmm(end_secs % 86400)
-                else:
-                    new_start = int(current_start)
-                    end_secs = int(
-                        _calc_work_end_with_breaks(
-                            new_start, work_dur, break_times=lane_breaks
-                        )
-                    )
-                    rr["_end_secs"] = end_secs
-                    rr["実終了時間"] = _seconds_to_hhmm(end_secs % 86400)
-
-                rr["_start_secs"] = int(new_start)
-                ddl = mtn_deadline_map.get(yama_no)
-                ddl_for_eval = _deadline_for_eval(ddl, new_start) if ddl is not None else None
-                rr["締切超過"] = bool(
-                    ddl is not None
-                    and ddl_for_eval is not None
-                    and int(end_secs) > int(ddl_for_eval)
-                )
-
-                prev_end = int(end_secs)
-                valid_idx += 1
+        _serialize_lane_overlaps()
 
     def _state_key(target_rows: List[dict]) -> Tuple[Tuple[int, str], ...]:
         return tuple(sorted((int(rr["山通番"]), str(rr.get("山工程", PROC_MAIN))) for rr in target_rows))

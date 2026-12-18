@@ -14,7 +14,7 @@ from ..models.constants import (
     BASE_ONE_TIME, MIDDLE_WORK, BASE_PER_PAL,
     SIZE5_TYPE, SIZE5_MAX_PALLETS_PER_YAMA,
     SPLIT_UKEIRE_ROUTES, HINO_VENDOR_PREFIX, PICKUP_DEADLINE_BUFFER_SECS,
-    MAX_BINS_PER_YAMA,
+    MAX_BINS_PER_YAMA, PROC_MAIN,
     R7_YAMA_TOLERANCE,
     REFILL_YAMAS_ENABLED, REFILL_MAX_SEARCH_NODES,
 )
@@ -24,7 +24,10 @@ from ..utils.normalizer import (
 from ..utils.common_settings import is_size17_2500mm_exception_enabled
 from ..utils.master_map import build_master_map_with_duplicate_warning
 from .bin_time_rules import build_bin_time_map, attach_unit_time_bounds, unit_floor_deadline
-from .process_assigner import _adjust_start_for_breaks, _calc_work_end_with_breaks
+from .process_assigner import (
+    _adjust_start_for_breaks, _calc_work_end_with_breaks, _is_truthy_flag,
+    compute_proc_details, assign_processes_by_arrival_time,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -278,10 +281,44 @@ def _sort_for_local_stack(df: pd.DataFrame) -> pd.DataFrame:
     return work.drop(columns=["_uk", "_uk_max"])
 
 
+def _add_set_flag_column(df: pd.DataFrame, master_df: Optional[pd.DataFrame]) -> pd.DataFrame:
+    """マスタのセットありフラグを明細へ反映する。"""
+    out = df.copy()
+    out["_is_set_bin"] = False
+    required = {"OData_納入先", "NONYUHIBIN", "セットありフラグ"}
+    if master_df is None or master_df.empty or not required.issubset(master_df.columns):
+        return out
+
+    master = master_df.copy()
+    master["OData_納入先"] = master["OData_納入先"].astype(str).str.strip().map(_normalize_dest_name)
+    master["NONYUHIBIN"] = master["NONYUHIBIN"].astype(str).str.strip().str.translate(_ZEN2HAN_DIGIT_COLON)
+    set_flags = {
+        (row["OData_納入先"], row["NONYUHIBIN"][-2:]): _is_truthy_flag(row["セットありフラグ"])
+        for _, row in master.iterrows()
+    }
+
+    def is_set_bin(row: pd.Series) -> bool:
+        vendor = _normalize_dest_name(str(row.get("納入先", row.get("SYUKKASAKI", ""))).strip())
+        if vendor in SPLIT_UKEIRE_ROUTES:
+            ukeire = str(row.get("UKEIRE", "")).strip()
+            split_vendor = f"{vendor}-{ukeire}" if ukeire else vendor
+            if (split_vendor, str(row.get("NONYUHIBIN", "")).strip().translate(_ZEN2HAN_DIGIT_COLON)[-2:]) in set_flags:
+                vendor = split_vendor
+        nony = str(row.get("NONYUHIBIN", "")).strip().translate(_ZEN2HAN_DIGIT_COLON)
+        order2 = nony[-2:] if len(nony) >= 2 else ""
+        return bool(set_flags.get((vendor, order2), False))
+
+    out["_is_set_bin"] = out.apply(is_set_bin, axis=1)
+    return out
+
+
 def _build_size1_stack_units(size1_packed: pd.DataFrame, mixing_key: str) -> pd.DataFrame:
     """サイズ1/21のローカル山から、混載判定用ユニット表を生成する。"""
     if "_aisle" not in size1_packed.columns:
         size1_packed = _add_aisle_column(size1_packed.copy())
+    if "_is_set_bin" not in size1_packed.columns:
+        size1_packed = size1_packed.copy()
+        size1_packed["_is_set_bin"] = False
     group_cols = _size1_local_group_cols(size1_packed) + ["ローカルグループ番号"]
 
     aggs = {
@@ -290,6 +327,8 @@ def _build_size1_stack_units(size1_packed: pd.DataFrame, mixing_key: str) -> pd.
         "_has_size1": ("_is_size1", "any"),
         "_has_size21": ("_is_size21", "any"),
         "_has_special_hinban": ("_has_special_hinban", "any"),
+        "_has_set_bin": ("_is_set_bin", "any"),
+        "_has_regular_bin": ("_is_set_bin", lambda flags: not bool(flags.all())),
         "_truck_key": ("_truck_key", "first"),
         "_aisle_set": ("_aisle", _aisle_set),  # Issue #146
     }
@@ -537,6 +576,194 @@ def _match_units_with_layer_rules(units: pd.DataFrame, height_cap: float) -> dic
     return {**id_map_1, **id_map_2}
 
 
+def _regular_deadline_regression_roots(
+    source_rows: pd.DataFrame, units: pd.DataFrame, id_map: dict,
+    group_cols: list, master_df: pd.DataFrame, previous_lane_end_times=None,
+) -> set:
+    """混載前後の実工程計画を比較し、後続通常便を新たに締切超過させる山を返す。"""
+    if source_rows.empty or master_df is None or not id_map:
+        return set()
+
+    unit_cols = group_cols + ["山ID", "_has_set_bin", "_has_regular_bin"]
+    rows = source_rows.merge(units[unit_cols], on=group_cols, how="left", validate="many_to_one")
+    if rows["山ID"].isna().any():
+        return set()
+
+    def root_map(mapping):
+        parent = {int(yama_id): int(yama_id) for yama_id in units["山ID"]}
+        for child, target in mapping.items():
+            child, target = int(child), int(target)
+            while parent[child] != child:
+                parent[child] = parent[parent[child]]
+                child = parent[child]
+            while parent[target] != target:
+                parent[target] = parent[parent[target]]
+                target = parent[target]
+            if child != target:
+                parent[child] = target
+        def find(yama_id):
+            while parent[yama_id] != yama_id:
+                parent[yama_id] = parent[parent[yama_id]]
+                yama_id = parent[yama_id]
+            return yama_id
+        return find
+
+    candidate_root = root_map(id_map)
+    component_flags = {}
+    for _, unit in units.iterrows():
+        root = candidate_root(int(unit["山ID"]))
+        flags = component_flags.setdefault(root, {"regular": False, "set": False})
+        flags["regular"] |= bool(unit["_has_regular_bin"])
+        flags["set"] |= bool(unit["_has_set_bin"])
+    mixed_roots = {
+        root for root, flags in component_flags.items()
+        if flags["regular"] and flags["set"]
+    }
+    if not mixed_roots:
+        return set()
+
+    def assign_plan(yama_column):
+        plan_rows = rows.copy()
+        plan_rows["山通番"] = plan_rows[yama_column].astype(int)
+        proc = compute_proc_details(plan_rows)
+        return assign_processes_by_arrival_time(
+            proc, master_df, previous_lane_end_times=previous_lane_end_times,
+        )
+
+    rows["_base_yama"] = rows["山ID"].astype(int)
+    rows["_candidate_yama"] = rows["山ID"].map(candidate_root).astype(int)
+    baseline = assign_plan("_base_yama").set_index("山通番")
+    candidate = assign_plan("_candidate_yama").set_index("山通番")
+    regular_units = units.loc[units["_has_regular_bin"] & ~units["_has_set_bin"], "山ID"]
+
+    if "締切超過" not in baseline.columns or "締切超過" not in candidate.columns:
+        # 判定列がない計画では比較を捏造せず、判定不能な混載だけを不採用にする。
+        return mixed_roots
+
+    return {
+        candidate_root(int(yama_id))
+        for yama_id in regular_units
+        if int(yama_id) in baseline.index
+        and candidate_root(int(yama_id)) in candidate.index
+        and not bool(baseline.loc[int(yama_id), "締切超過"])
+        and bool(candidate.loc[candidate_root(int(yama_id)), "締切超過"])
+    }
+
+
+def _remove_set_mixes_that_delay_regular_bins(
+    id_map: dict, units: pd.DataFrame, previous_lane_end_times=None,
+    source_rows: Optional[pd.DataFrame] = None, group_cols: Optional[list] = None,
+    master_df: Optional[pd.DataFrame] = None,
+) -> dict:
+    """セット混載で通常便の開始または後続便の締切を悪化させる候補を除外する。"""
+    required = {"山ID", "_has_set_bin", "_has_regular_bin", "_床秒"}
+    if not id_map or not required.issubset(units.columns):
+        return id_map
+
+    unit_meta = units.set_index("山ID")
+    parent = {int(yama_id): int(yama_id) for yama_id in unit_meta.index}
+    metadata = {}
+    for yama_id, row in unit_meta.iterrows():
+        floor = pd.to_numeric(pd.Series([row["_床秒"]]), errors="coerce").iloc[0]
+        has_set = bool(row["_has_set_bin"])
+        has_regular = bool(row["_has_regular_bin"])
+        metadata[int(yama_id)] = {
+            "has_set": has_set,
+            "has_regular": has_regular,
+            "set_floor": float(floor) if has_set and pd.notna(floor) else None,
+            "regular_floor": float(floor) if has_regular and pd.notna(floor) else None,
+        }
+
+    def find(yama_id: int) -> int:
+        while parent[yama_id] != yama_id:
+            parent[yama_id] = parent[parent[yama_id]]
+            yama_id = parent[yama_id]
+        return yama_id
+
+    for child, target in id_map.items():
+        child_root, target_root = find(int(child)), find(int(target))
+        if child_root == target_root:
+            continue
+        left, right = metadata[child_root], metadata[target_root]
+        set_floors = [v for v in (left["set_floor"], right["set_floor"]) if v is not None]
+        regular_floors = [v for v in (left["regular_floor"], right["regular_floor"]) if v is not None]
+        has_set = left["has_set"] or right["has_set"]
+        has_regular = left["has_regular"] or right["has_regular"]
+        if has_set and has_regular and set_floors and regular_floors:
+            main_end = int((previous_lane_end_times or {}).get(PROC_MAIN, 0) or 0)
+            set_ready = max(max(set_floors), main_end)
+            regular_ready = max(min(regular_floors), main_end)
+            if set_ready > regular_ready:
+                continue
+        parent[child_root] = target_root
+        metadata[target_root] = {
+            "has_set": has_set,
+            "has_regular": has_regular,
+            "set_floor": max(set_floors) if set_floors else None,
+            "regular_floor": min(regular_floors) if regular_floors else None,
+        }
+
+    accepted = {yama_id: find(yama_id) for yama_id in parent if find(yama_id) != yama_id}
+    if source_rows is None or group_cols is None or master_df is None:
+        return accepted
+
+    regression_roots = _regular_deadline_regression_roots(
+        source_rows, units, accepted, group_cols, master_df,
+        previous_lane_end_times=previous_lane_end_times,
+    )
+    if not regression_roots:
+        return accepted
+
+    original_roots = {yama_id: find(yama_id) for yama_id in parent}
+    mixed_components = {}
+    for yama_id, component_root in original_roots.items():
+        members = [member for member, root in original_roots.items() if root == component_root]
+        if any(metadata[member]["has_set"] for member in members) and any(
+            metadata[member]["has_regular"] for member in members
+        ):
+            mixed_components[component_root] = {
+                child: target for child, target in accepted.items()
+                if original_roots[int(child)] == component_root
+            }
+
+    remaining = dict(accepted)
+    while True:
+        regression_roots = _regular_deadline_regression_roots(
+            source_rows, units, remaining, group_cols, master_df,
+            previous_lane_end_times=previous_lane_end_times,
+        )
+        if not regression_roots:
+            break
+
+        rejected_component = False
+        for links in mixed_components.values():
+            trial = {child: target for child, target in remaining.items() if child not in links}
+            trial_regressions = _regular_deadline_regression_roots(
+                source_rows, units, trial, group_cols, master_df,
+                previous_lane_end_times=previous_lane_end_times,
+            )
+            if regression_roots - trial_regressions:
+                remaining = trial
+                rejected_component = True
+                break
+        if not rejected_component:
+            remaining_component = next(
+                (
+                    links for links in mixed_components.values()
+                    if any(child in remaining for child in links)
+                ),
+                None,
+            )
+            if remaining_component is None:
+                break
+            remaining = {
+                child: target for child, target in remaining.items()
+                if child not in remaining_component
+            }
+
+    return remaining
+
+
 # ===== メインパイプライン =====
 def run_pipeline(
     data_manager,
@@ -651,7 +878,8 @@ def run_pipeline(
     size1_mixed_summary, size1_mixed_details = None, None
     if not expanded.empty and expanded["サイズ種類"].astype(str).str.strip().isin(["1", "21"]).any():
         size1_mixed_summary, size1_mixed_details = _build_size1_mixed(
-            expanded, height_cap, mixing_key, master_df
+            expanded, height_cap, mixing_key, master_df,
+            previous_lane_end_times=previous_lane_end_times,
         )
 
     lane_end_times = dict(previous_lane_end_times or {})
@@ -1072,7 +1300,9 @@ def _refill_truck(pallets: list, current_count: int, lower_bound: int, height_ca
     return _refill_best_layout(pallets, len(best), height_cap, max_nodes, orig_of, best)
 
 
-def _refill_yamas_per_truck(df: pd.DataFrame, height_cap: float) -> pd.DataFrame:
+def _refill_yamas_per_truck(
+    df: pd.DataFrame, height_cap: float, units: Optional[pd.DataFrame] = None,
+) -> pd.DataFrame:
     """要件 R10: トラック（入車時間）ごとに、パレット1枚単位で山を組み直して、山の数を減らす。
 
     R4 の6段階は「ローカル山」を丸ごと足すだけなので、列ごとの端数（例: 1,500・1,500・1,250）が
@@ -1094,35 +1324,69 @@ def _refill_yamas_per_truck(df: pd.DataFrame, height_cap: float) -> pd.DataFrame
             yamas_of_truck.setdefault(next(iter(trucks)), []).append(y)
 
     new_yama = yama.copy()
+    unit_meta = None
+    if units is not None and {"山通番", "_has_set_bin", "_has_regular_bin", "_床秒"}.issubset(units.columns):
+        unit_meta = units.groupby("山通番", sort=False).agg(
+            _has_set_bin=("_has_set_bin", "any"),
+            _has_regular_bin=("_has_regular_bin", "any"),
+            _床秒=("_床秒", "max"),
+        )
     for truck, ys in sorted(yamas_of_truck.items()):
         if len(ys) < 2:
             continue
         ys = sorted(ys)
-        ys_set = set(ys)
-        positions = [pos for pos, y in enumerate(yama) if int(y) in ys_set]
-        pallets = [_StagedYama(records[pos]) for pos in positions]
-        total = sum(p.height for p in pallets)
-        cap_max = (
-            max(float(height_cap), float(SPECIAL_HINBAN_HEIGHT_CAP))
-            if any(p.special for p in pallets) else float(height_cap)
-        )
-        lower_bound = max(1, math.ceil(total / cap_max - 1e-9)) if cap_max > 0 else 1
-        if len(ys) <= lower_bound:
-            continue  # すでに最少
-        found = _refill_truck(
-            pallets, len(ys), lower_bound, float(height_cap), int(REFILL_MAX_SEARCH_NODES),
-            [int(yama[pos]) for pos in positions],  # 各パレットの6段階の山番号
-        )
-        if found is None or len(found) >= len(ys):
-            continue
-        # 山番号は、元の山番号を小さい順に再利用する
-        for yama_id, members in zip(ys, sorted(found, key=min)):
-            for local_idx in members:
-                new_yama[positions[local_idx]] = yama_id
-        logger.info(
-            "[R10] 山の組み直し: 入車%s: %d山 → %d山（パレット%d枚）",
-            truck or "(未設定)", len(ys), len(found), len(positions),
-        )
+        pools = [ys]
+        if unit_meta is not None:
+            set_ids = [
+                y for y in ys
+                if bool(unit_meta.loc[y, "_has_set_bin"])
+                and not bool(unit_meta.loc[y, "_has_regular_bin"])
+            ]
+            regular_ids = [
+                y for y in ys
+                if bool(unit_meta.loc[y, "_has_regular_bin"])
+                and not bool(unit_meta.loc[y, "_has_set_bin"])
+            ]
+            mixed_ids = [
+                y for y in ys
+                if bool(unit_meta.loc[y, "_has_set_bin"])
+                and bool(unit_meta.loc[y, "_has_regular_bin"])
+            ]
+            if set_ids and regular_ids:
+                # R10 runs after mixed-bin safety filtering; do not let regrouping
+                # create a new set/regular mix that bypasses that comparison.
+                pools = [pool for pool in (set_ids, regular_ids) if pool]
+                classified_ids = set(set_ids) | set(regular_ids) | set(mixed_ids)
+                pools.extend([[y] for y in ys if y not in classified_ids])
+                pools.extend([[y] for y in mixed_ids])
+
+        for pool in pools:
+            if len(pool) < 2:
+                continue
+            pool_set = set(pool)
+            positions = [pos for pos, y in enumerate(yama) if int(y) in pool_set]
+            pallets = [_StagedYama(records[pos]) for pos in positions]
+            total = sum(p.height for p in pallets)
+            cap_max = (
+                max(float(height_cap), float(SPECIAL_HINBAN_HEIGHT_CAP))
+                if any(p.special for p in pallets) else float(height_cap)
+            )
+            lower_bound = max(1, math.ceil(total / cap_max - 1e-9)) if cap_max > 0 else 1
+            if len(pool) <= lower_bound:
+                continue
+            found = _refill_truck(
+                pallets, len(pool), lower_bound, float(height_cap), int(REFILL_MAX_SEARCH_NODES),
+                [int(yama[pos]) for pos in positions],
+            )
+            if found is None or len(found) >= len(pool):
+                continue
+            for yama_id, members in zip(pool, sorted(found, key=min)):
+                for local_idx in members:
+                    new_yama[positions[local_idx]] = yama_id
+            logger.info(
+                "[R10] 山の組み直し: 入車%s: %d山 → %d山（パレット%d枚）",
+                truck or "(未設定)", len(pool), len(found), len(positions),
+            )
 
     if np.array_equal(new_yama, yama):
         return df
@@ -1136,10 +1400,47 @@ def _sort_by_move_desc(df: pd.DataFrame) -> pd.DataFrame:
     return df.sort_values(by=["移動工数"], ascending=[False]).copy()
 
 
+def _mixed_start_delays_regular(
+    mountain: pd.DataFrame, max_floor: int, main_end: int,
+) -> bool:
+    """混載が通常便のみの場合より通常便の着手を遅らせるか。"""
+    if "_is_set_bin" not in mountain.columns:
+        return False
+    is_set = mountain["_is_set_bin"].fillna(False).astype(bool)
+    regular = mountain.loc[~is_set]
+    if regular.empty or not is_set.any():
+        return False
+
+    def work_duration(rows: pd.DataFrame) -> int:
+        moves = pd.to_numeric(rows["移動工数"], errors="coerce")
+        max_move = float(moves.max()) if moves.notna().any() else 0.0
+        pallet_count = len(rows)
+        return int(np.round(
+            max_move + BASE_ONE_TIME + (pallet_count - 1) * MIDDLE_WORK
+            + pallet_count * BASE_PER_PAL, 0,
+        ))
+
+    regular_floor = pd.to_numeric(
+        regular.get("_rescue_床秒", pd.Series(dtype=float)), errors="coerce",
+    ).max()
+    if pd.isna(regular_floor):
+        regular_floor = max_floor
+    regular_start = _adjust_start_for_breaks(
+        max(int(regular_floor), main_end), work_duration(regular),
+    )
+    mixed_start = _adjust_start_for_breaks(
+        max(max_floor, main_end), work_duration(mountain),
+    )
+    return mixed_start > regular_start
+
+
 def _needs_mixed_deadline_rescue(
     mountain: pd.DataFrame, max_floor: int, min_deadline: Optional[int],
+    main_end: int = 0,
 ) -> bool:
-    """他山との競合を除いても、休憩と山全体の工数で締切に間に合わないか。"""
+    """通常便の開始遅延または休憩込みの締切超過を起こす混載か。"""
+    if _mixed_start_delays_regular(mountain, max_floor, main_end):
+        return True
     if min_deadline is None:
         return False
     if max_floor > min_deadline:
@@ -1151,12 +1452,15 @@ def _needs_mixed_deadline_rescue(
         max_move + BASE_ONE_TIME + (pallet_count - 1) * MIDDLE_WORK
         + pallet_count * BASE_PER_PAL, 0,
     ))
-    earliest_start = _adjust_start_for_breaks(max_floor, work_secs)
+    earliest_start = _adjust_start_for_breaks(max(max_floor, main_end), work_secs)
     earliest_finish = _calc_work_end_with_breaks(earliest_start, work_secs)
     return earliest_finish > min_deadline
 
 
-def _build_size1_mixed(expanded, height_cap, mixing_key, master_df=None, _legacy=False):
+def _build_size1_mixed(
+    expanded, height_cap, mixing_key, master_df=None, _legacy=False,
+    previous_lane_end_times=None,
+):
     """種類1/21の混載処理（1/21以外は対象外）。
 
     _legacy=True のときは、要件 R1〜R5 を入れる前（main）と同じ組み方をする（R7 の比較用）。
@@ -1252,6 +1556,7 @@ def _build_size1_mixed(expanded, height_cap, mixing_key, master_df=None, _legacy
                         .agg(**_mix).reset_index().to_string(index=False),
         )
 
+    size1_packed = _add_set_flag_column(size1_packed, master_df)
     group_table = _build_size1_stack_units(size1_packed, mixing_key)
     # Issue #96/#170: マスタから床・締切を計算してユニットへ付与（混載判定の予防チェック用）。
     # bin_time_map は変数化し、後段の _rescue_split_conflict_vendor（同じ関数内のクロージャ）
@@ -1272,6 +1577,10 @@ def _build_size1_mixed(expanded, height_cap, mixing_key, master_df=None, _legacy
     # 要件 R4〜R6: 列 → エリア → 全体の6段階でまとめる（従来ロジックは旧マッチング）
     match_fn = _match_units_with_layer_rules if _legacy else _match_units_staged
     id_map = match_fn(group_table, float(height_cap))
+    id_map = _remove_set_mixes_that_delay_regular_bins(
+        id_map, group_table, previous_lane_end_times=previous_lane_end_times,
+        source_rows=size1_packed, group_cols=group_cols, master_df=master_df,
+    )
 
     def repr_id(x: int) -> int:
         while x in id_map:
@@ -1289,7 +1598,9 @@ def _build_size1_mixed(expanded, height_cap, mixing_key, master_df=None, _legacy
     )
     # 要件 R10: 1つのトラックだけの山を、パレット1枚単位で組み直して山を減らす（従来ロジックは対象外）
     if not _legacy and REFILL_YAMAS_ENABLED:
-        size1_with_mountain = _refill_yamas_per_truck(size1_with_mountain, float(height_cap))
+        size1_with_mountain = _refill_yamas_per_truck(
+            size1_with_mountain, float(height_cap), units=group_table
+        )
 
 
     def _rescue_split_conflict_vendor(df_with_mountain: pd.DataFrame) -> pd.DataFrame:
@@ -1314,6 +1625,7 @@ def _build_size1_mixed(expanded, height_cap, mixing_key, master_df=None, _legacy
                 rr.get("納入先", ""), rr.get("NONYUHIBIN", ""),
                 rr.get("入車時間", ""), bin_time_map,
                 ukeire=rr.get("UKEIRE", ""),
+                is_set_bin=bool(rr.get("_is_set_bin", False)),
             )
             floors.append(int(floor_secs))
             deadlines.append(deadline_secs)
@@ -1331,7 +1643,15 @@ def _build_size1_mixed(expanded, height_cap, mixing_key, master_df=None, _legacy
             min_deadline = int(deadlines_in_yama.min()) if not deadlines_in_yama.empty else None
             max_floor = int(sub["_rescue_床秒"].max())
 
-            if not _needs_mixed_deadline_rescue(sub, max_floor, min_deadline):
+            main_end = int((previous_lane_end_times or {}).get(PROC_MAIN, 0) or 0)
+            if not _needs_mixed_deadline_rescue(sub, max_floor, min_deadline, main_end):
+                continue
+
+            # 混載で通常便の着手が遅れる場合は、セット分を通常便から分離する。
+            is_set = sub.get("_is_set_bin", pd.Series(False, index=sub.index)).fillna(False).astype(bool)
+            if is_set.any() and (~is_set).any() and _mixed_start_delays_regular(sub, max_floor, main_end):
+                out.loc[sub.index[is_set], "山通番"] = int(next_yama)
+                next_yama += 1
                 continue
 
             # 山内で最も締切が厳しい納入先を単独山へ分離して救済する。
@@ -1417,7 +1737,8 @@ def _build_size1_mixed(expanded, height_cap, mixing_key, master_df=None, _legacy
     # 要件 R7（安全弁）: 従来ロジック（main と同じ組み方）でも組み、山が増えるなら従来の結果を使う
     if not _legacy:
         legacy_summary, legacy_details = _build_size1_mixed(
-            expanded, height_cap, mixing_key, master_df=master_df, _legacy=True
+            expanded, height_cap, mixing_key, master_df=master_df, _legacy=True,
+            previous_lane_end_times=previous_lane_end_times,
         )
         new_count = int(size1_mixed_details["山通番"].nunique())
         legacy_count = int(legacy_details["山通番"].nunique())

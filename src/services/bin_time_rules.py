@@ -24,7 +24,14 @@ from ..models.constants import PICKUP_DEADLINE_BUFFER_SECS, SPLIT_UKEIRE_ROUTES
 from ..utils.normalizer import (
     _normalize_dest_name, _normalize_hhmm, _ZEN2HAN_DIGIT_COLON,
 )
-from .process_assigner import _get_prev_bin_for_vendor, _cycle_aware_prev_floor_secs
+from .process_assigner import (
+    ARRIVAL_BUFFER_SECS,
+    _get_prev_bin_for_vendor,
+    _cycle_aware_prev_floor_secs,
+    _is_hino_2lane_target,
+    _set_flag_main_limit_secs,
+    _shift_index_for_secs,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -86,14 +93,15 @@ def _clean_text(value) -> str:
 
 
 def unit_floor_deadline(
-    vendor, nonyuhibin, arrival_hhmm, bin_time_map: BinTimeMap, ukeire=""
+    vendor, nonyuhibin, arrival_hhmm, bin_time_map: BinTimeMap, ukeire="", *, is_set_bin=False
 ) -> Tuple[int, Optional[int]]:
     """1ユニット（納入先×便）の (床秒, 締切秒 or None) を返す。
 
     締切: ユニットに付与済みの「入車時間」を優先（SPLIT_UKEIRE_ROUTES 解決済みのため）。
           無ければマスタ辞書から引く。
     床  : 前便（01便は最終便へ巻き戻り = process_assigner._get_prev_bin_for_vendor）の
-          入車 + 10分。前便が前日側に見える場合は -24h 補正（_cycle_aware_prev_floor_secs）。
+          入車 + 10分。通常便は日跨ぎ補正し、セットあり便は工程割当と同じ前便選択を使う。
+    締切: セットあり便は開始床・入車時刻の直区分に応じたメイン工程上限を適用（日野を除く）。
     KVC・元町・織機は、受入がマスタにあれば「納入先-受入」の行を使う。
     """
     vendor = _normalize_dest_name(str(vendor).strip())
@@ -119,16 +127,38 @@ def unit_floor_deadline(
         b = None
     if b is not None:
         vendor_bins = _vendor_bin_numbers(bin_time_map, key_vendor)
-        prev_bin = _get_prev_bin_for_vendor(
+        first_prev_bin = _get_prev_bin_for_vendor(
             key_vendor, b, {key_vendor: vendor_bins}, allow_wrap=True, offset=1,
         )
+        prev_bin = first_prev_bin
+        if is_set_bin and arrival is not None:
+            for _ in range(len(vendor_bins)):
+                if prev_bin is None or int(prev_bin) == b:
+                    break
+                prev_secs = bin_time_map.get((key_vendor, prev_bin))
+                if prev_secs is None or int(prev_secs) != int(arrival):
+                    break
+                prev_bin = _get_prev_bin_for_vendor(
+                    key_vendor, int(prev_bin), {key_vendor: vendor_bins},
+                    allow_wrap=True, offset=1,
+                )
+            else:
+                prev_bin = first_prev_bin
         if prev_bin is not None:
             prev_secs = bin_time_map.get((key_vendor, prev_bin))
             if prev_secs is not None:
-                if arrival is not None:
+                if is_set_bin and not _is_hino_2lane_target(vendor):
+                    floor = int(prev_secs) + ARRIVAL_BUFFER_SECS
+                elif arrival is not None:
                     floor = _cycle_aware_prev_floor_secs(int(prev_secs), int(arrival))
                 else:
                     floor = int(prev_secs) + FLOOR_BUFFER_SECS
+
+    if is_set_bin and arrival is not None and deadline is not None and not _is_hino_2lane_target(vendor):
+        limit_from_floor = _set_flag_main_limit_secs(_shift_index_for_secs(int(floor))) if floor > 0 else 0
+        limit_from_arrival = _set_flag_main_limit_secs(_shift_index_for_secs(int(arrival)))
+        deadline = max(deadline, limit_from_floor, limit_from_arrival)
+
     return floor, deadline
 
 
@@ -142,6 +172,7 @@ def attach_unit_time_bounds(units: pd.DataFrame, bin_time_map: BinTimeMap) -> pd
             u.get("納入先", ""), u.get("NONYUHIBIN", ""),
             u.get("入車時間", ""), bin_time_map,
             ukeire=u.get("UKEIRE", ""),
+            is_set_bin=bool(u.get("_has_set_bin", False)),
         )
         floors.append(float(floor))
         deadlines.append(float(deadline) if deadline is not None else float("inf"))

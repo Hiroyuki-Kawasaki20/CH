@@ -79,7 +79,7 @@ from src.services.export_archive import archive_export, resolve_archive_dir
 from src.utils.normalizer import _normalize_dest_name, _ZEN2HAN_DIGIT_COLON
 from src.utils.common_settings import is_size17_2500mm_exception_enabled
 
-APP_VERSION = "2026-12-04 あふれ混載山の空き枠救済（秒付き引継ぎ対応）・バッテリー交換後の工程別下限・締切判定・サイズ17特例切替"
+APP_VERSION = "2026-12-04 通常便優先・セット単独山前倒し抑止（秒付き引継ぎ対応）・交換後優先順確認・バッテリー交換後の工程別下限・締切判定・サイズ17特例切替"
 # ===== CustomTkinter 設定 =====
 ctk.set_appearance_mode("light")
 ctk.set_default_color_theme("blue")
@@ -1421,6 +1421,19 @@ class App(ctk.CTk):
                         for m in mountain_info
                         if m.get("入車時間_秒") is not None
                     }
+                    priority_precedence_map = {}
+                    for set_mountain in mountain_info:
+                        set_arrival = set_mountain.get("セット便入車_秒")
+                        if not set_mountain.get("セット単独山") or set_arrival is None:
+                            continue
+                        earlier_regular_yamas = [
+                            int(regular_mountain["山通番"])
+                            for regular_mountain in mountain_info
+                            if regular_mountain.get("通常便入車_秒") is not None
+                            and int(regular_mountain["通常便入車_秒"]) < int(set_arrival)
+                        ]
+                        if earlier_regular_yamas:
+                            priority_precedence_map[int(set_mountain["山通番"])] = earlier_regular_yamas
                     self._deadline_unknown_yamas = {
                         int(m["山通番"])
                         for m in mountain_info
@@ -1482,6 +1495,7 @@ class App(ctk.CTk):
                         "start_floor_map": start_floor_map,
                         "latest_start_map": latest_start_map,
                         "baseline_schedule_map": baseline_schedule_map,
+                        "priority_precedence_map": priority_precedence_map,
                     }
 
                     # 動作確認用ログ（ON時のみ）。
@@ -1510,6 +1524,7 @@ class App(ctk.CTk):
                         relief_lane_start_secs=relief_lane_start_secs,
                         latest_start_map=latest_start_map,
                         baseline_schedule_map=baseline_schedule_map,
+                        priority_precedence_map=priority_precedence_map,
                     )
                     self.virtual_insert_result = result
                     if not result.get("inserted", False):

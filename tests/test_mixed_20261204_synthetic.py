@@ -71,6 +71,60 @@ def _assign(details, master, main, relief):
     )
 
 
+def _takaoka02_hino06_case(set_work=72.9, previous_takaoka_arrival="21:35"):
+    shipments, master = _case()
+    shipments = shipments.copy()
+    shipments.loc[shipments["HINBAN"] == "SYNTH-T", [
+        "NONYUHIBIN", "納入先", "SYUKKASAKI", "UKEIRE", "移動工数",
+    ]] = ["2026120702", "高岡", "高岡", "K5", set_work]
+    shipments.loc[shipments["HINBAN"] == "SYNTH-O", [
+        "NONYUHIBIN", "納入先", "SYUKKASAKI", "UKEIRE",
+    ]] = ["2026120706", "日野EH", "日野EH", "06"]
+    master.loc[
+        (master["OData_納入先"] == "高岡") & (master["NONYUHIBIN"] == "01"),
+        "入車時間",
+    ] = previous_takaoka_arrival
+    master = pd.concat([
+        master,
+        pd.DataFrame([("日野EH", "06", "23:50", "")], columns=master.columns),
+    ], ignore_index=True)
+    return shipments, master
+
+
+def _final_plan_and_export(shipments, master, previous):
+    from src.services.exporter import build_spo_export_df
+    from src.services.scheduler import rescue_overflow_splits
+
+    _, _, _, groups, _, mixed = run_pipeline(
+        _DataManager(shipments), None, DEFAULT_HEIGHT_CAP, "UKEIRE",
+        master_df=master, previous_lane_end_times=previous,
+    )
+    display = build_all_mountain_details(groups, mixed)
+    proc = compute_proc_details(display)
+    assigned, lane_ends = assign_processes_by_arrival_time(
+        proc, master, previous_lane_end_times=previous, return_lane_end_times=True,
+    )
+    display, proc, assigned, _ = rescue_overflow_splits(
+        display, proc, assigned, master, previous, lane_ends,
+    )
+    exported = build_spo_export_df(
+        proc,
+        dict(zip(assigned["山通番"], assigned["山工程"])),
+        dict(zip(assigned["山通番"], assigned["実開始時間"])),
+        deadline_exceeded_map=dict(zip(assigned["山通番"], assigned["締切超過"])),
+        overflow_yamas=set(assigned.loc[assigned["山工程"] == PROC_OVERFLOW, "山通番"]),
+    )
+    return display, proc, assigned, exported
+
+
+def _excel_shipment_details(readback):
+    return [
+        (item["OData__x7d0d__x5165__x5148_"], item["NONYUHIBIN"], item["UKEIRE"])
+        for raw in readback["GroupedData"]
+        for item in json.loads(raw)
+    ]
+
+
 def test_synthetic_mixed_mountain_is_split_and_both_are_on_time():
     shipments, master = _case()
     summary, details = _pipeline(shipments, master)
@@ -554,6 +608,65 @@ def test_rescue_still_rejects_new_work_that_pushes_fixed_lane_head():
     )
 
 
+def test_overflow_rescue_places_regular_before_set_only_after_completion():
+    from src.services.scheduler import rescue_overflow_splits
+
+    shipments, master = _case()
+    regular = shipments.loc[shipments["HINBAN"] == "SYNTH-O"].iloc[[0]].copy()
+    regular = pd.concat([regular, regular.copy()], ignore_index=True)
+    regular["HINBAN"] = ["SYNTH-REGULAR-A", "SYNTH-REGULAR-B"]
+    regular["NONYUHIBIN"] = ["2026120702", "2026120708"]
+    regular["山通番"] = 1
+    regular["移動工数"] = 126
+    master.loc[(master["OData_納入先"] == "織機-28") & master["NONYUHIBIN"].eq("01"), "入車時間"] = "20:00"
+    master.loc[(master["OData_納入先"] == "織機-28") & master["NONYUHIBIN"].eq("02"), "入車時間"] = "22:21"
+    master.loc[(master["OData_納入先"] == "織機-28") & master["NONYUHIBIN"].eq("07"), "入車時間"] = "20:01"
+    master.loc[(master["OData_納入先"] == "織機-28") & master["NONYUHIBIN"].eq("08"), "入車時間"] = "22:22"
+    master.loc[(master["OData_納入先"] == "高岡") & master["NONYUHIBIN"].eq("01"), "入車時間"] = "22:01"
+    master.loc[(master["OData_納入先"] == "高岡") & master["NONYUHIBIN"].eq("02"), "入車時間"] = "22:30"
+
+    set_only = shipments.loc[shipments["HINBAN"] == "SYNTH-T"].copy()
+    set_only["NONYUHIBIN"] = "2026120702"
+    set_only["山通番"] = 2
+    display = pd.concat([regular, set_only], ignore_index=True)
+    details = compute_proc_details(display)
+    previous = {
+        PROC_MAIN: _time_to_seconds("22:05"),
+        PROC_RELIEF: _time_to_seconds("22:05"),
+        PROC_OVERFLOW: 0,
+    }
+
+    assigned, lane_ends = assign_processes_by_arrival_time(
+        details, master, previous_lane_end_times=previous,
+        return_lane_end_times=True, include_internal_times=True,
+    )
+    regular_before = assigned.loc[assigned["山通番"] == 1].iloc[0]
+    set_before = assigned.loc[assigned["山通番"] == 2].iloc[0]
+    assert regular_before["山工程"] == PROC_OVERFLOW
+    assert set_before["_start_secs"] >= regular_before["_end_secs"]
+
+    new_display, new_details, result, _ = rescue_overflow_splits(
+        display, details, assigned, master, previous, lane_ends,
+    )
+
+    assert len(result) == len(assigned) + 1
+    regular_yamas = set(new_display.loc[
+        new_display["HINBAN"].str.startswith("SYNTH-REGULAR-"), "山通番",
+    ].astype(int))
+    assert len(regular_yamas) == 2
+    regular_results = result.loc[result["山通番"].isin(regular_yamas)]
+    set_yama = int(new_display.loc[new_display["HINBAN"] == "SYNTH-T", "山通番"].iloc[0])
+    set_result = result.loc[result["山通番"] == set_yama].iloc[0]
+    assert regular_results["山工程"].isin((PROC_MAIN, PROC_RELIEF)).all()
+    assert not regular_results["締切超過"].any()
+    assert set_result["山工程"] in (PROC_MAIN, PROC_RELIEF)
+    assert regular_results["山工程"].ne(set_result["山工程"]).any()
+    assert set_result["_start_secs"] >= regular_results["_end_secs"].max()
+    assert set_result["_end_secs"] <= _mountain_context(
+        new_details.loc[new_details["山通番"] == set_yama], master,
+    )[0][0]["締め切り_秒"]
+
+
 @pytest.mark.parametrize("valid_history", [True, False])
 def test_mixed_rescue_preserves_remaining_overflow_history(valid_history):
     from src.services.scheduler import rescue_overflow_splits
@@ -794,6 +907,11 @@ def test_synthetic_bounds_and_break():
     ]
     assert bounds == [(16 * 3600 + 55 * 60, 21 * 3600 + 25 * 60),
                       (20 * 3600 + 45 * 60, 23 * 3600 + 25 * 60)]
+    set_floor, set_deadline = unit_floor_deadline(
+        "高岡", "2026120702", "06:45", build_bin_time_map(master), is_set_bin=True,
+    )
+    assert set_floor == 21 * 3600 + 45 * 60
+    assert set_deadline == 25 * 3600 + 35 * 60
     start = _adjust_start_for_breaks(bounds[1][0], 581)
     assert start == 22 * 3600 + 5 * 60
     assert _calc_work_end_with_breaks(start, 581) == 22 * 3600 + 14 * 60 + 41
@@ -843,3 +961,109 @@ def test_congested_lanes_should_rescue_mixed_overflow():
     assert details["山通番"].nunique() == 2
     assert not assigned["山工程"].eq(PROC_OVERFLOW).any()
     assert not assigned["締切超過"].any()
+
+
+def test_takaoka_02_artificial_set_bin_overflow_matches_effective_deadline():
+    shipments, master = _case()
+    set_bin = shipments.iloc[[0]].copy()
+    set_bin["NONYUHIBIN"] = "2026120702"
+    set_bin["入車時間"] = "06:45"
+    set_bin = pd.concat(
+        [set_bin.assign(HINBAN=f"SYNTH-T2-{index}") for index in range(300)],
+        ignore_index=True,
+    )
+    set_bin["山通番"] = 1
+    proc = compute_proc_details(set_bin)
+    previous = {PROC_MAIN: 20 * 3600 + 36 * 60, PROC_RELIEF: 20 * 3600 + 42 * 60}
+
+    context, _, _, _ = _mountain_context(proc, master)
+    assigned = assign_processes_by_arrival_time(
+        proc, master, previous_lane_end_times=previous,
+    )
+    row = assigned.iloc[0]
+    effective_deadline = context[0]["締め切り_秒"]
+    start_secs = _time_to_seconds(row["実開始時間"])
+    end_secs = _time_to_seconds(row["実終了時間"])
+    if end_secs < start_secs:
+        end_secs += 24 * 3600
+
+    assert effective_deadline == 25 * 3600 + 35 * 60
+    assert row["山工程"] == PROC_OVERFLOW
+    assert row["実開始時間"] == "22:05"
+    assert row["実終了時間"] == "03:05"
+    assert end_secs == 27 * 3600 + 5 * 60
+    assert end_secs > effective_deadline
+    assert row["締切超過"]
+
+
+def test_generated_safe_mixed_plan_matches_regular_baseline_through_excel(tmp_path, monkeypatch):
+    from src.services import sorter
+    from src.services.exporter import build_spo_export_df
+    from src.services.scheduler import rescue_overflow_splits
+
+    set_unit_lookups = []
+    original_unit_floor_deadline = sorter.unit_floor_deadline
+
+    def record_unit_floor_deadline(*args, **kwargs):
+        set_unit_lookups.append((args[0], str(args[1])[-2:], kwargs.get("is_set_bin")))
+        return original_unit_floor_deadline(*args, **kwargs)
+
+    monkeypatch.setattr(sorter, "unit_floor_deadline", record_unit_floor_deadline)
+
+    shipments, master = _case()
+    master.loc[
+        (master["OData_納入先"] == "高岡") & (master["NONYUHIBIN"] == "01"),
+        ["セットありフラグ", "入車時間"],
+    ] = ["1", "22:30"]
+    previous = {PROC_MAIN: 20 * 3600 + 36 * 60, PROC_RELIEF: 20 * 3600 + 42 * 60}
+
+    def final_plan(inputs):
+        _, _, _, groups, _, mixed = run_pipeline(
+            _DataManager(inputs), None, DEFAULT_HEIGHT_CAP, "UKEIRE",
+            master_df=master, previous_lane_end_times=previous,
+        )
+        display = build_all_mountain_details(groups, mixed)
+        proc = compute_proc_details(display)
+        assigned, lane_ends = assign_processes_by_arrival_time(
+            proc, master, previous_lane_end_times=previous, return_lane_end_times=True,
+        )
+        display, proc, assigned, _ = rescue_overflow_splits(
+            display, proc, assigned, master, previous, lane_ends,
+        )
+        exported = build_spo_export_df(
+            proc,
+            dict(zip(assigned["山通番"], assigned["山工程"])),
+            dict(zip(assigned["山通番"], assigned["実開始時間"])),
+            deadline_exceeded_map=dict(zip(assigned["山通番"], assigned["締切超過"])),
+        )
+        return display, assigned, exported
+
+    regular_only = shipments.loc[shipments["HINBAN"] != "SYNTH-T"].copy()
+    baseline_display, baseline_assignment, _ = final_plan(regular_only)
+    mixed_display, mixed_assignment, exported = final_plan(shipments)
+
+    assert set(mixed_display["HINBAN"]) == set(shipments["HINBAN"])
+    assert mixed_display["山通番"].nunique() == 1
+    assert mixed_display["_is_set_bin"].astype(bool).any()
+    assert (~mixed_display["_is_set_bin"].astype(bool)).any()
+    assert ("高岡", "01", True) in set_unit_lookups
+    assert not mixed_assignment["締切超過"].any()
+    regular_yama = mixed_display.loc[~mixed_display["_is_set_bin"].astype(bool), "山通番"].iloc[0]
+    baseline_yama = baseline_display["山通番"].iloc[0]
+    regular_start = mixed_assignment.loc[mixed_assignment["山通番"] == regular_yama, "実開始時間"].iloc[0]
+    baseline_start = baseline_assignment.loc[baseline_assignment["山通番"] == baseline_yama, "実開始時間"].iloc[0]
+    assert regular_start == baseline_start == "22:05"
+
+    output_path = tmp_path / "generated-mixed-plan.xlsx"
+    exported.to_excel(output_path, index=False)
+    readback = pd.read_excel(output_path)
+    assert readback["パレット数"].sum() == len(shipments)
+    exported_details = [
+        (item["OData__x7d0d__x5165__x5148_"], item["NONYUHIBIN"], item["UKEIRE"])
+        for raw in readback["GroupedData"]
+        for item in json.loads(raw)
+    ]
+    expected_details = list(zip(shipments["納入先"], shipments["NONYUHIBIN"], shipments["UKEIRE"]))
+    assert sorted(exported_details) == sorted(expected_details)
+    assert not readback["締切超過"].any()
+    assert set(readback["引取開始時間"]) == set(mixed_assignment["実開始時間"])

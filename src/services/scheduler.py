@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 import logging
 
@@ -424,6 +425,7 @@ def insert_virtual_mountain_into_lane(
     relief_lane_start_secs: Optional[int] = None,
     latest_start_map: Optional[Dict[int, int]] = None,
     baseline_schedule_map: Optional[Dict[int, dict]] = None,
+    priority_precedence_map: Optional[Dict[int, List[int]]] = None,
 ) -> dict:
     """Insert a virtual mountain only when the resulting plan preserves constraints."""
     current_main = [dict(row) for row in main_lane_rows]
@@ -475,6 +477,7 @@ def insert_virtual_mountain_into_lane(
     baseline_end = {}
     baseline_start_lateness = {}
     latest_start_map = latest_start_map or {}
+    priority_precedence_map = priority_precedence_map or {}
     baseline_schedule_provided = baseline_schedule_map is not None
     baseline_schedule_map = baseline_schedule_map or {}
     existing_yamas = {int(row["山通番"]) for row in current_main + current_relief}
@@ -560,6 +563,23 @@ def insert_virtual_mountain_into_lane(
                 if start_lateness > baseline_start_lateness.get(yama_no, 0):
                     valid = False
                     break
+        if not valid:
+            continue
+        for set_yama, prior_regular_yamas in priority_precedence_map.items():
+            set_row = final_by_yama.get(int(set_yama))
+            if set_row is None or set_row.get("start_secs") is None:
+                valid = False
+                break
+            for regular_yama in prior_regular_yamas:
+                regular_row = final_by_yama.get(int(regular_yama))
+                if regular_row is None or regular_row.get("end_secs") is None:
+                    valid = False
+                    break
+                if int(set_row["start_secs"]) < int(regular_row["end_secs"]):
+                    valid = False
+                    break
+            if not valid:
+                break
         if not valid:
             continue
 
@@ -751,6 +771,13 @@ def _mountain_context(
             prev_time = time_mins
         return prev_time
 
+    def _calendar_arrival_order(nony: str, pickup: str) -> Optional[int]:
+        try:
+            delivery_day = datetime.strptime(nony[:8], "%Y%m%d").toordinal()
+            return delivery_day * 24 * 3600 + _time_to_seconds(pickup)
+        except (TypeError, ValueError):
+            return None
+
     info: List[dict] = []
     prev_arrival_floor_map: Dict[int, int] = {}
 
@@ -764,6 +791,12 @@ def _mountain_context(
         start_time_secs = None
         prev_arrival_floor_secs = None
         latest_start_secs = None
+        regular_arrival_secs = None
+        set_arrival_secs = None
+        regular_arrival_order = None
+        set_arrival_order = None
+        regular_arrival_order_unknown = False
+        set_arrival_order_unknown = False
 
         for _, row in sub.iterrows():
             _dest_raw = str(row.get("納入先", "")).strip()
@@ -804,7 +837,22 @@ def _mountain_context(
                     raise ValueError(f"分割候補の開始下限を確定できません: {lookup_vendor} {order2}")
                 continue
 
+            arrival_order = _calendar_arrival_order(nony, pickup)
             set_flag = bool(set_flag_map.get((lookup_vendor, order2), False))
+            if set_flag:
+                set_arrival_secs = int(pickup_secs) if set_arrival_secs is None else min(set_arrival_secs, int(pickup_secs))
+                if arrival_order is None:
+                    set_arrival_order = None
+                    set_arrival_order_unknown = True
+                elif not set_arrival_order_unknown:
+                    set_arrival_order = arrival_order if set_arrival_order is None else min(set_arrival_order, arrival_order)
+            else:
+                regular_arrival_secs = int(pickup_secs) if regular_arrival_secs is None else min(regular_arrival_secs, int(pickup_secs))
+                if arrival_order is None:
+                    regular_arrival_order = None
+                    regular_arrival_order_unknown = True
+                elif not regular_arrival_order_unknown:
+                    regular_arrival_order = arrival_order if regular_arrival_order is None else min(regular_arrival_order, arrival_order)
             shift_idx = _shift_index_for_secs(pickup_secs)
             latest_start_secs = int(pickup_secs) if latest_start_secs is None else min(latest_start_secs, int(pickup_secs))
             strict_deadline = max(0, int(pickup_secs) - PICKUP_DEADLINE_BUFFER_SECS)
@@ -994,6 +1042,11 @@ def _mountain_context(
                 "締め切り_秒": deadline_secs,
                 "開始時間_秒": int(start_time_secs or 0),
                 "入車時間_秒": latest_start_secs,
+                "通常便入車_秒": regular_arrival_secs,
+                "セット便入車_秒": set_arrival_secs,
+                "通常便入車_日時順": regular_arrival_order,
+                "セット便入車_日時順": set_arrival_order,
+                "セット単独山": set_arrival_secs is not None and regular_arrival_secs is None,
             }
         )
         prev_arrival_floor_map[yama_int] = int(prev_arrival_floor_secs or 0)
@@ -1102,7 +1155,7 @@ def rescue_overflow_splits(
             lanes[lane].sort(key=lambda row: row["start"])
         return lanes
 
-    def find_placement(lanes, jobs):
+    def find_placement(lanes, jobs, fixed_set_starts):
         # 2件までの候補を、固定済み作業の前後と両工程へ挿入する。
         positions = [(lane, pos) for lane in (PROC_MAIN, PROC_RELIEF)
                      for pos in range(len(lanes[lane]) + 1)]
@@ -1150,7 +1203,25 @@ def rescue_overflow_splits(
                     if not valid:
                         break
                 if valid:
-                    return placements
+                    for yama, (_, _, end, _) in placements.items():
+                        job = next((item for item in jobs if item["山通番"] == yama), None)
+                        if (job is None or job.get("セット単独山") is None
+                                or fixed_set_starts is None):
+                            valid = False
+                            break
+                        if job.get("セット単独山") is False:
+                            regular_arrival = job.get("通常便入車_日時順")
+                            for set_start, set_arrival, set_yama in fixed_set_starts:
+                                if regular_arrival is None or set_arrival is None:
+                                    valid = False
+                                    break
+                                if regular_arrival <= set_arrival and end > set_start:
+                                    valid = False
+                                    break
+                            if not valid:
+                                break
+                    if valid:
+                        return placements
         return None
 
     for yama in result.loc[result["山工程"] == PROC_OVERFLOW, "山通番"].tolist():
@@ -1192,10 +1263,27 @@ def rescue_overflow_splits(
         if lanes is None:
             logger.warning("山%sの分割救済を見送りました: 確定済み工程を検証できません", yama)
             continue
-        placements = find_placement(lanes, mixed)
+        fixed_set_starts = []
+        for lane_rows in lanes.values():
+            for fixed in lane_rows:
+                fixed_details = details[details["山通番"] == fixed["山通番"]]
+                try:
+                    fixed_info, _, _, _ = _mountain_context(fixed_details, master_df)
+                except ValueError:
+                    fixed_set_starts = None
+                    break
+                if len(fixed_info) != 1 or fixed_info[0].get("セット単独山") is None:
+                    fixed_set_starts = None
+                    break
+                if fixed_info[0]["セット単独山"]:
+                    fixed_set_starts.append((fixed["start"], fixed_info[0].get("セット便入車_日時順"),
+                                             fixed["山通番"]))
+            if fixed_set_starts is None:
+                break
+        placements = find_placement(lanes, mixed, fixed_set_starts)
         splitting = placements is None
         if splitting:
-            placements = find_placement(lanes, jobs)
+            placements = find_placement(lanes, jobs, fixed_set_starts)
         if placements is None:
             logger.info("山%sの分割救済を見送りました: 両山が締切内に入る空き枠がありません", yama)
             continue
