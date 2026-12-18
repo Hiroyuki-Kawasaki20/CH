@@ -608,6 +608,65 @@ def test_rescue_still_rejects_new_work_that_pushes_fixed_lane_head():
     )
 
 
+def test_overflow_rescue_places_regular_before_set_only_after_completion():
+    from src.services.scheduler import rescue_overflow_splits
+
+    shipments, master = _case()
+    regular = shipments.loc[shipments["HINBAN"] == "SYNTH-O"].iloc[[0]].copy()
+    regular = pd.concat([regular, regular.copy()], ignore_index=True)
+    regular["HINBAN"] = ["SYNTH-REGULAR-A", "SYNTH-REGULAR-B"]
+    regular["NONYUHIBIN"] = ["2026120702", "2026120708"]
+    regular["山通番"] = 1
+    regular["移動工数"] = 126
+    master.loc[(master["OData_納入先"] == "織機-28") & master["NONYUHIBIN"].eq("01"), "入車時間"] = "20:00"
+    master.loc[(master["OData_納入先"] == "織機-28") & master["NONYUHIBIN"].eq("02"), "入車時間"] = "22:21"
+    master.loc[(master["OData_納入先"] == "織機-28") & master["NONYUHIBIN"].eq("07"), "入車時間"] = "20:01"
+    master.loc[(master["OData_納入先"] == "織機-28") & master["NONYUHIBIN"].eq("08"), "入車時間"] = "22:22"
+    master.loc[(master["OData_納入先"] == "高岡") & master["NONYUHIBIN"].eq("01"), "入車時間"] = "22:01"
+    master.loc[(master["OData_納入先"] == "高岡") & master["NONYUHIBIN"].eq("02"), "入車時間"] = "22:30"
+
+    set_only = shipments.loc[shipments["HINBAN"] == "SYNTH-T"].copy()
+    set_only["NONYUHIBIN"] = "2026120702"
+    set_only["山通番"] = 2
+    display = pd.concat([regular, set_only], ignore_index=True)
+    details = compute_proc_details(display)
+    previous = {
+        PROC_MAIN: _time_to_seconds("22:05"),
+        PROC_RELIEF: _time_to_seconds("22:05"),
+        PROC_OVERFLOW: 0,
+    }
+
+    assigned, lane_ends = assign_processes_by_arrival_time(
+        details, master, previous_lane_end_times=previous,
+        return_lane_end_times=True, include_internal_times=True,
+    )
+    regular_before = assigned.loc[assigned["山通番"] == 1].iloc[0]
+    set_before = assigned.loc[assigned["山通番"] == 2].iloc[0]
+    assert regular_before["山工程"] == PROC_OVERFLOW
+    assert set_before["_start_secs"] >= regular_before["_end_secs"]
+
+    new_display, new_details, result, _ = rescue_overflow_splits(
+        display, details, assigned, master, previous, lane_ends,
+    )
+
+    assert len(result) == len(assigned) + 1
+    regular_yamas = set(new_display.loc[
+        new_display["HINBAN"].str.startswith("SYNTH-REGULAR-"), "山通番",
+    ].astype(int))
+    assert len(regular_yamas) == 2
+    regular_results = result.loc[result["山通番"].isin(regular_yamas)]
+    set_yama = int(new_display.loc[new_display["HINBAN"] == "SYNTH-T", "山通番"].iloc[0])
+    set_result = result.loc[result["山通番"] == set_yama].iloc[0]
+    assert regular_results["山工程"].isin((PROC_MAIN, PROC_RELIEF)).all()
+    assert not regular_results["締切超過"].any()
+    assert set_result["山工程"] in (PROC_MAIN, PROC_RELIEF)
+    assert regular_results["山工程"].ne(set_result["山工程"]).any()
+    assert set_result["_start_secs"] >= regular_results["_end_secs"].max()
+    assert set_result["_end_secs"] <= _mountain_context(
+        new_details.loc[new_details["山通番"] == set_yama], master,
+    )[0][0]["締め切り_秒"]
+
+
 @pytest.mark.parametrize("valid_history", [True, False])
 def test_mixed_rescue_preserves_remaining_overflow_history(valid_history):
     from src.services.scheduler import rescue_overflow_splits

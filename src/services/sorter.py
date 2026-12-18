@@ -747,7 +747,19 @@ def _remove_set_mixes_that_delay_regular_bins(
                 rejected_component = True
                 break
         if not rejected_component:
-            break
+            remaining_component = next(
+                (
+                    links for links in mixed_components.values()
+                    if any(child in remaining for child in links)
+                ),
+                None,
+            )
+            if remaining_component is None:
+                break
+            remaining = {
+                child: target for child, target in remaining.items()
+                if child not in remaining_component
+            }
 
     return remaining
 
@@ -1340,10 +1352,12 @@ def _refill_yamas_per_truck(
                 if bool(unit_meta.loc[y, "_has_set_bin"])
                 and bool(unit_meta.loc[y, "_has_regular_bin"])
             ]
-            set_floors = pd.to_numeric(unit_meta.loc[set_ids, "_床秒"], errors="coerce") if set_ids else pd.Series(dtype=float)
-            regular_floors = pd.to_numeric(unit_meta.loc[regular_ids, "_床秒"], errors="coerce") if regular_ids else pd.Series(dtype=float)
-            if not set_floors.empty and not regular_floors.empty and set_floors.max() > regular_floors.min():
+            if set_ids and regular_ids:
+                # R10 runs after mixed-bin safety filtering; do not let regrouping
+                # create a new set/regular mix that bypasses that comparison.
                 pools = [pool for pool in (set_ids, regular_ids) if pool]
+                classified_ids = set(set_ids) | set(regular_ids) | set(mixed_ids)
+                pools.extend([[y] for y in ys if y not in classified_ids])
                 pools.extend([[y] for y in mixed_ids])
 
         for pool in pools:

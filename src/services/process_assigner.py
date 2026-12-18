@@ -1900,11 +1900,24 @@ def _legacy_assign_processes_by_arrival_time(
         # 従来はEDF品質保護の復帰(selected_rows[:] = edf_result_clean)が必ず発火し、
         # キーを持つEDF側の行に丸ごと置き換わっていたため露出しなかった。
         # ここでは「キーが既にある行だけ更新する」ガードを外し、常に書き込む。
+        def _row_start_secs(rr: dict):
+            internal_start = rr.get("_start_secs")
+            if internal_start is not None:
+                try:
+                    if not pd.isna(internal_start):
+                        return int(internal_start)
+                except (TypeError, ValueError):
+                    pass
+            return _to_operational_timeline_secs(
+                _time_to_seconds(str(rr.get("実開始時間", "")))
+            )
+
         def _op_start(rr: dict):
-            st = _to_operational_timeline_secs(_time_to_seconds(str(rr.get("実開始時間", ""))))
+            st = _row_start_secs(rr)
             return (st is None, st if st is not None else float("inf"), int(rr.get("山通番", 0)))
 
         def _serialize_lane_overlaps():
+
             lane_labels = []
             for rr in target_rows:
                 label = rr.get("山工程")
@@ -1915,12 +1928,10 @@ def _legacy_assign_processes_by_arrival_time(
                 lane_rows = [rr for rr in target_rows if rr.get("山工程") == proc_label]
                 lane_rows.sort(key=_op_start)
                 lane_breaks = _breaks_for_proc(proc_label)
-                prev_end = None
+                prev_end = int(prev_lane_floor.get(proc_label, 0) or 0) or None
                 valid_idx = 0
                 for rr in lane_rows:
-                    current_start = _to_operational_timeline_secs(
-                        _time_to_seconds(str(rr.get("実開始時間", "")))
-                    )
+                    current_start = _row_start_secs(rr)
                     if current_start is None:
                         rr["照合追加180秒"] = False
                         rr["締切超過"] = False
@@ -1992,9 +2003,7 @@ def _legacy_assign_processes_by_arrival_time(
                         predecessor_ends.append(int(regular_end))
                 if not predecessor_ends:
                     continue
-                set_start = _to_operational_timeline_secs(
-                    _time_to_seconds(str(set_row.get("実開始時間", "")))
-                )
+                set_start = _row_start_secs(set_row)
                 priority_floor = max(predecessor_ends)
                 if set_start is None or int(set_start) >= priority_floor:
                     continue
@@ -2005,6 +2014,7 @@ def _legacy_assign_processes_by_arrival_time(
                     break_times=_breaks_for_proc(lane),
                 ))
                 set_row["実開始時間"] = _seconds_to_hhmm(adjusted_start % 86400)
+                set_row["_start_secs"] = int(adjusted_start)
                 changed = True
             if not changed:
                 break
