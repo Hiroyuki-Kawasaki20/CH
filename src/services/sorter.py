@@ -329,6 +329,7 @@ def _build_size1_stack_units(size1_packed: pd.DataFrame, mixing_key: str) -> pd.
         "_has_special_hinban": ("_has_special_hinban", "any"),
         "_has_set_bin": ("_is_set_bin", "any"),
         "_has_regular_bin": ("_is_set_bin", lambda flags: not bool(flags.all())),
+        "_pallet_count": ("高さ", "size"),
         "_truck_key": ("_truck_key", "first"),
         "_aisle_set": ("_aisle", _aisle_set),  # Issue #146
     }
@@ -764,6 +765,117 @@ def _remove_set_mixes_that_delay_regular_bins(
     return remaining
 
 
+def _reattach_rejected_set_mix_regular_singletons(
+    original_map: dict, accepted_map: dict, units: pd.DataFrame,
+    source_rows: Optional[pd.DataFrame], group_cols: Optional[list],
+    master_df: Optional[pd.DataFrame], height_cap: float,
+    previous_lane_end_times=None,
+) -> dict:
+    """セット混載却下で単独になった通常便を、適合する既存通常便山へ戻す。"""
+    required = {"山ID", "_has_set_bin", "_has_regular_bin", "_床秒", "_締切秒", "_pallet_count"}
+    if (
+        not original_map or not required.issubset(units.columns)
+        or source_rows is None or group_cols is None or master_df is None
+    ):
+        return accepted_map
+
+    records = _staged_unit_records(units)
+    yamas = {record["id"]: _StagedYama(record) for record in records}
+
+    def build_components(id_map):
+        parent = {yama_id: yama_id for yama_id in yamas}
+
+        def find(yama_id):
+            while parent[yama_id] != yama_id:
+                parent[yama_id] = parent[parent[yama_id]]
+                yama_id = parent[yama_id]
+            return yama_id
+
+        for child, target in id_map.items():
+            parent[find(int(child))] = find(int(target))
+
+        member_ids = {}
+        for yama_id in yamas:
+            member_ids.setdefault(find(yama_id), []).append(yama_id)
+
+        components = {}
+        for root, members in member_ids.items():
+            mountain = yamas[root].clone()
+            for member_id in members:
+                if member_id != root:
+                    mountain.absorb(yamas[member_id])
+            mountain.id = root
+            components[root] = mountain
+        return components, find
+
+    original_components, _ = build_components(original_map)
+    components, current_find = build_components(accepted_map)
+    candidate_ids = set()
+    for mountain in original_components.values():
+        has_set = any(member["has_set"] for member in mountain.members)
+        has_regular = any(member["has_regular"] for member in mountain.members)
+        if not (has_set and has_regular):
+            continue
+        for member in mountain.members:
+            yama_id = member["id"]
+            if (
+                member["has_set"] or not member["has_regular"]
+                or member["pallet_count"] != 1
+            ):
+                continue
+            current = components[current_find(yama_id)]
+            if len(current.members) == 1 and current.members[0]["id"] == yama_id:
+                candidate_ids.add(yama_id)
+
+    if not candidate_ids:
+        return accepted_map
+
+    def regular_only(mountain):
+        return (
+            any(member["has_regular"] for member in mountain.members)
+            and not any(member["has_set"] for member in mountain.members)
+        )
+
+    result = dict(accepted_map)
+    for _label, need_row, need_area, need_truck in _STAGED_MATCH_SCOPES:
+        for candidate_id in sorted(
+            candidate_ids, key=lambda yama_id: yamas[yama_id].sort_key(),
+        ):
+            components, current_find = build_components(result)
+            candidate_root = current_find(candidate_id)
+            candidate = components[candidate_root]
+            if len(candidate.members) != 1 or candidate_root != candidate_id:
+                continue
+
+            destinations = sorted(
+                (
+                    mountain for root, mountain in components.items()
+                    if root != candidate_root and regular_only(mountain)
+                ),
+                key=_StagedYama.sort_key,
+            )
+            for destination in destinations:
+                if not _can_merge_staged(
+                    destination, candidate, height_cap, need_row, need_area, need_truck,
+                ):
+                    continue
+                trial = dict(result)
+                trial[candidate_id] = destination.id
+                previous_regressions = _regular_deadline_regression_roots(
+                    source_rows, units, result, group_cols, master_df,
+                    previous_lane_end_times=previous_lane_end_times,
+                )
+                trial_regressions = _regular_deadline_regression_roots(
+                    source_rows, units, trial, group_cols, master_df,
+                    previous_lane_end_times=previous_lane_end_times,
+                )
+                if trial_regressions.issubset(previous_regressions):
+                    result = trial
+                    break
+
+    return result
+
+
 # ===== メインパイプライン =====
 def run_pipeline(
     data_manager,
@@ -995,6 +1107,9 @@ def _staged_unit_records(units: pd.DataFrame) -> list:
             "move": _to_float(u.get("Max移動工数"), float("-inf")),
             "has1": bool(u.get("_has_size1", False)),
             "has21": bool(u.get("_has_size21", False)),
+            "has_regular": bool(u.get("_has_regular_bin", False)),
+            "has_set": bool(u.get("_has_set_bin", False)),
+            "pallet_count": _to_float(u.get("_pallet_count"), 0.0),
             "special": bool(u.get("_has_special_hinban", False)),
             "vendor": vendor,
             "nony": nony,
@@ -1576,11 +1691,17 @@ def _build_size1_mixed(
         )
     # 要件 R4〜R6: 列 → エリア → 全体の6段階でまとめる（従来ロジックは旧マッチング）
     match_fn = _match_units_with_layer_rules if _legacy else _match_units_staged
-    id_map = match_fn(group_table, float(height_cap))
+    initial_id_map = match_fn(group_table, float(height_cap))
     id_map = _remove_set_mixes_that_delay_regular_bins(
-        id_map, group_table, previous_lane_end_times=previous_lane_end_times,
+        initial_id_map, group_table, previous_lane_end_times=previous_lane_end_times,
         source_rows=size1_packed, group_cols=group_cols, master_df=master_df,
     )
+    if not _legacy:
+        id_map = _reattach_rejected_set_mix_regular_singletons(
+            initial_id_map, id_map, group_table,
+            source_rows=size1_packed, group_cols=group_cols, master_df=master_df,
+            height_cap=float(height_cap), previous_lane_end_times=previous_lane_end_times,
+        )
 
     def repr_id(x: int) -> int:
         while x in id_map:
