@@ -197,6 +197,99 @@ def test_rejects_mixes_when_removing_either_one_still_leaves_regression(monkeypa
     assert accepted == {}
 
 
+def _fallback_unit(yama_id, height, *, has_set=False, pallet_count=1, truck="00:40", floor=0, deadline=100000):
+    return {
+        "山ID": yama_id,
+        "高さ合計": height,
+        "Max移動工数": 100,
+        "_has_size1": True,
+        "_has_size21": False,
+        "_has_special_hinban": False,
+        "_has_set_bin": has_set,
+        "_has_regular_bin": not has_set,
+        "_pallet_count": pallet_count,
+        "納入先": f"vendor-{yama_id}",
+        "NONYUHIBIN": "2026122101",
+        "_truck_key": truck,
+        "_area": "C15",
+        "_row": "C15-A",
+        "_床秒": floor,
+        "_締切秒": deadline,
+    }
+
+
+def test_rechecks_single_regular_bin_after_set_mix_is_rejected(monkeypatch):
+    units = pd.DataFrame([
+        _fallback_unit(19, 1500, truck="23:35", floor=74700, deadline=84300),
+        _fallback_unit(20, 810, truck="00:40", floor=42600, deadline=88200),
+        _fallback_unit(30, 1560, has_set=True, truck="06:45", floor=78300, deadline=92100),
+    ])
+    monkeypatch.setattr(sorter, "_regular_deadline_regression_roots", lambda *args, **kwargs: set())
+
+    result = sorter._reattach_rejected_set_mix_regular_singletons(
+        {20: 30}, {}, units,
+        source_rows=pd.DataFrame(), group_cols=["test"], master_df=pd.DataFrame(),
+        height_cap=2450,
+    )
+
+    assert result == {20: 19}
+
+
+def test_does_not_recheck_regular_unit_with_multiple_expanded_pallets(monkeypatch):
+    units = pd.DataFrame([
+        _fallback_unit(19, 1500),
+        _fallback_unit(20, 1620, pallet_count=2),
+        _fallback_unit(30, 1560, has_set=True),
+    ])
+    monkeypatch.setattr(sorter, "_regular_deadline_regression_roots", lambda *args, **kwargs: set())
+
+    result = sorter._reattach_rejected_set_mix_regular_singletons(
+        {20: 30}, {}, units,
+        source_rows=pd.DataFrame(), group_cols=["test"], master_df=pd.DataFrame(),
+        height_cap=2450,
+    )
+
+    assert result == {}
+
+
+def test_recheck_keeps_single_regular_bin_when_no_existing_mountain_fits(monkeypatch):
+    units = pd.DataFrame([
+        _fallback_unit(19, 1700, truck="23:35", floor=74700, deadline=84300),
+        _fallback_unit(20, 810, truck="00:40", floor=42600, deadline=88200),
+        _fallback_unit(30, 1560, has_set=True, truck="06:45", floor=78300, deadline=92100),
+    ])
+    monkeypatch.setattr(sorter, "_regular_deadline_regression_roots", lambda *args, **kwargs: set())
+
+    result = sorter._reattach_rejected_set_mix_regular_singletons(
+        {20: 30}, {}, units,
+        source_rows=pd.DataFrame(), group_cols=["test"], master_df=pd.DataFrame(),
+        height_cap=2450,
+    )
+
+    assert result == {}
+
+
+def test_recheck_rejects_addition_that_introduces_regular_deadline_regression(monkeypatch):
+    units = pd.DataFrame([
+        _fallback_unit(19, 1500, truck="23:35", floor=74700, deadline=84300),
+        _fallback_unit(20, 810, truck="00:40", floor=42600, deadline=88200),
+        _fallback_unit(30, 1560, has_set=True, truck="06:45", floor=78300, deadline=92100),
+    ])
+
+    def regression_roots(_source, _units, candidate, *_args, **_kwargs):
+        return {candidate[20]} if 20 in candidate else set()
+
+    monkeypatch.setattr(sorter, "_regular_deadline_regression_roots", regression_roots)
+
+    result = sorter._reattach_rejected_set_mix_regular_singletons(
+        {20: 30}, {}, units,
+        source_rows=pd.DataFrame(), group_cols=["test"], master_df=pd.DataFrame(),
+        height_cap=2450,
+    )
+
+    assert result == {}
+
+
 def test_refill_does_not_create_new_regular_set_mix_after_safety_filter():
     pallets = pd.DataFrame([
         {
