@@ -312,13 +312,20 @@ def _add_set_flag_column(df: pd.DataFrame, master_df: Optional[pd.DataFrame]) ->
     return out
 
 
+def _shipment_receipt_key(row: pd.Series):
+    key = tuple(_to_key_str(row.get(column)) for column in ("納入先", "NONYUHIBIN", "UKEIRE"))
+    return key if all(key) else None
+
+
 def _build_size1_stack_units(size1_packed: pd.DataFrame, mixing_key: str) -> pd.DataFrame:
     """サイズ1/21のローカル山から、混載判定用ユニット表を生成する。"""
+    size1_packed = size1_packed.copy()
     if "_aisle" not in size1_packed.columns:
-        size1_packed = _add_aisle_column(size1_packed.copy())
+        size1_packed = _add_aisle_column(size1_packed)
     if "_is_set_bin" not in size1_packed.columns:
-        size1_packed = size1_packed.copy()
         size1_packed["_is_set_bin"] = False
+    if {"納入先", "NONYUHIBIN", "UKEIRE"}.issubset(size1_packed.columns):
+        size1_packed["_shipment_receipt_key"] = size1_packed.apply(_shipment_receipt_key, axis=1)
     group_cols = _size1_local_group_cols(size1_packed) + ["ローカルグループ番号"]
 
     aggs = {
@@ -333,6 +340,11 @@ def _build_size1_stack_units(size1_packed: pd.DataFrame, mixing_key: str) -> pd.
         "_truck_key": ("_truck_key", "first"),
         "_aisle_set": ("_aisle", _aisle_set),  # Issue #146
     }
+    if "_shipment_receipt_key" in size1_packed.columns:
+        aggs["_shipment_receipt_keys"] = (
+            "_shipment_receipt_key",
+            lambda keys: frozenset(key for key in keys if key is not None),
+        )
     if mixing_key in size1_packed.columns:
         aggs[mixing_key] = (mixing_key, "first")
     # 「納入先」は group_cols（groupbyキー）に含まれるため、aggsには入れない
@@ -1053,6 +1065,7 @@ class _StagedYama:
         self.trucks = {unit["truck"]}
         self.bins = {unit["bin"]}
         self.vendor_trucks = {unit["vendor"]: {unit["truck"]}}
+        self.shipment_receipt_keys = set(unit["shipment_receipt_keys"])
         self.floor = unit["floor"]
         self.deadline = unit["deadline"]
 
@@ -1068,6 +1081,7 @@ class _StagedYama:
         self.bins |= other.bins
         for vendor, trucks in other.vendor_trucks.items():
             self.vendor_trucks.setdefault(vendor, set()).update(trucks)
+        self.shipment_receipt_keys.update(other.shipment_receipt_keys)
         self.floor = max(self.floor, other.floor)
         self.deadline = min(self.deadline, other.deadline)
 
@@ -1085,6 +1099,7 @@ class _StagedYama:
         c.trucks = set(self.trucks)
         c.bins = set(self.bins)
         c.vendor_trucks = {v: set(t) for v, t in self.vendor_trucks.items()}
+        c.shipment_receipt_keys = set(self.shipment_receipt_keys)
         c.floor = self.floor
         c.deadline = self.deadline
         return c
@@ -1114,6 +1129,7 @@ def _staged_unit_records(units: pd.DataFrame) -> list:
             "vendor": vendor,
             "nony": nony,
             "bin": (vendor, nony[-2:]),
+            "shipment_receipt_keys": u.get("_shipment_receipt_keys", frozenset()),
             "truck": _to_key_str(u.get("_truck_key")),
             "area": _to_key_str(u.get("_area")) or UNKNOWN_STORE_AREA,
             "row": _to_key_str(u.get("_row")) or UNKNOWN_STORE_AREA,
@@ -1181,17 +1197,52 @@ def _match_units_staged(units: pd.DataFrame, height_cap: float) -> dict:
     if units is None or units.empty:
         return {}
     yamas = {r["id"]: _StagedYama(r) for r in _staged_unit_records(units)}
+
+    def has_compatible_same_receipt_partner(yama: _StagedYama) -> bool:
+        if len(yama.shipment_receipt_keys) != 1:
+            return False
+        receipt_key = next(iter(yama.shipment_receipt_keys))
+        return any(
+            candidate.id != yama.id
+            and candidate.shipment_receipt_keys == {receipt_key}
+            and any(
+                _can_merge_staged(yama, candidate, height_cap, *scope[1:])
+                for scope in _STAGED_MATCH_SCOPES
+            )
+            for candidate in yamas.values()
+        )
+
     for _label, need_row, need_area, need_truck in _STAGED_MATCH_SCOPES:
         for base_id in [y.id for y in sorted(yamas.values(), key=_StagedYama.sort_key)]:
             base = yamas.get(base_id)
             if base is None:  # この段階で、すでに他の山に入った
                 continue
             while True:
+                same_receipt = (
+                    next(iter(base.shipment_receipt_keys))
+                    if len(base.shipment_receipt_keys) == 1
+                    else None
+                )
+                candidates = sorted(
+                    yamas.values(),
+                    key=lambda candidate: (
+                        0 if same_receipt is not None and candidate.shipment_receipt_keys == {same_receipt} else 1,
+                        candidate.sort_key(),
+                    ),
+                )
                 partner = next(
                     (
-                        c for c in sorted(yamas.values(), key=_StagedYama.sort_key)
+                        c for c in candidates
                         if c.id != base.id
                         and _can_merge_staged(base, c, height_cap, need_row, need_area, need_truck)
+                        and not (
+                            c.trucks != base.trucks
+                            and c.shipment_receipt_keys != base.shipment_receipt_keys
+                            and (
+                                has_compatible_same_receipt_partner(base)
+                                or has_compatible_same_receipt_partner(c)
+                            )
+                        )
                     ),
                     None,
                 )
@@ -1210,6 +1261,7 @@ def _staged_pallet_record(pos: int, r) -> dict:
     """パレット1枚を、6段階まとめ用の dict にする（_staged_unit_records と同じキー）。"""
     vendor = _to_key_str(r.get("納入先"))
     nony = _to_key_str(r.get("NONYUHIBIN"))
+    receipt_key = _shipment_receipt_key(r)
     return {
         "id": pos,
         "height": _to_float(r.get("高さ"), 0.0),
@@ -1220,6 +1272,7 @@ def _staged_pallet_record(pos: int, r) -> dict:
         "vendor": vendor,
         "nony": nony,
         "bin": (vendor, nony[-2:]),
+        "shipment_receipt_keys": frozenset((receipt_key,)) if receipt_key is not None else frozenset(),
         "truck": _to_key_str(r.get("_truck_key")),
         "area": _to_key_str(r.get("_area")) or UNKNOWN_STORE_AREA,
         "row": _to_key_str(r.get("_row")) or UNKNOWN_STORE_AREA,

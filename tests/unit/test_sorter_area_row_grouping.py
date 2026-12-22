@@ -349,6 +349,33 @@ def test_same_truck_is_preferred_within_row():
     assert _mix_yamas(rows) == [["店A@C15-A-1"], ["店B@C15-A-2", "店C@C15-A-3"]]
 
 
+def test_same_shipment_and_receipt_precedes_competing_mixed_load():
+    """同じ便・受入の適合候補を、先行する別便混載より優先してまとめる。"""
+    rows = [
+        _mix_row("織機", "C15-A-3", 1500, 10.0, arrival="23:35"),
+        _mix_row("織機", "C12-B-6", 550, 5.0, arrival="23:35"),
+        _mix_row("KVC", "C15-A-2", 810, 9.0, arrival="06:45"),
+    ]
+    assert _mix_yamas(rows) == [
+        ["KVC@C15-A-2"],
+        ["織機@C12-B-6", "織機@C15-A-3"],
+    ]
+
+
+def test_same_truck_alone_does_not_prioritize_other_receipt():
+    """トラックキーが同じだけでは、別受入の候補を同一便扱いしない。"""
+    rows = [
+        _mix_row("織機", "C15-A-3", 1500, 10.0, arrival="23:35"),
+        _mix_row("織機", "C12-B-6", 550, 5.0, arrival="23:35"),
+        _mix_row("KVC", "C15-A-2", 810, 9.0, arrival="06:45"),
+    ]
+    rows[1]["UKEIRE"] = "02"
+    assert _mix_yamas(rows) == [
+        ["KVC@C15-A-2", "織機@C15-A-3"],
+        ["織機@C12-B-6"],
+    ]
+
+
 def test_unknown_store_waits_until_stage5():
     """R1/R4: ストアが不明のパレットは段階5・6まで待つ（同じエリアの相手を先に組む）。"""
     rows = [
